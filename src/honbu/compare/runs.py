@@ -21,18 +21,28 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from honbu.compare.configs import (
     Comparison,
     ComparisonLevel,
+    _diff_mappings,
     compare_configs,
     render_comparison,
 )
 from honbu.core.blocks import CONFIG_HASH_NAME
 from honbu.core.canonical import CANONICAL_ENCODER_VERSION, canonical_bytes, hash_source
-from honbu.core.hashes import ByteHash, FieldHash, HashEntry, HashRegistry, read_hash_entries
-from honbu.errors import RefusalError
+from honbu.core.hashes import (
+    ByteHash,
+    FieldHash,
+    HashEntry,
+    HashRegistry,
+    project_model,
+    read_hash_entries,
+    select_paths,
+)
+from honbu.core.markers import parse_dotted, prune_path
+from honbu.errors import DeclarationError, RefusalError
 from honbu.flow.compose import composed_config_path, resolved_config_path
 from honbu.flow.manifest import Manifest
 from honbu.flow.project import ProjectSpec
@@ -263,6 +273,40 @@ def _is_config_field_hash(
     return gate == config_hash_name
 
 
+def _resolve_field_hash_include(
+    decl: FieldHash, record: _RunRecord
+) -> Sequence[str] | None:
+    if not isinstance(decl.include, Mapping):
+        return decl.include
+    raw_cmd = record.manifest.data.get("command")
+    candidates: list[str] = []
+    if isinstance(raw_cmd, str) and raw_cmd:
+        candidates.append(raw_cmd)
+    elif isinstance(raw_cmd, Sequence):
+        parts = [str(part) for part in raw_cmd if part]
+        if parts:
+            candidates.append("-".join(parts))
+            candidates.append(" ".join(parts))
+    for slug in candidates:
+        if slug in decl.include:
+            return decl.include[slug]
+    if not candidates and len(decl.include) == 1:
+        return next(iter(decl.include.values()))
+    return None
+
+
+def _project_raw_field_hash(
+    cfg_raw: Mapping[str, Any],
+    *,
+    include: Sequence[str],
+    exclude: Sequence[str],
+) -> dict[str, Any]:
+    projected = select_paths(cfg_raw, include)
+    for dotted in exclude:
+        prune_path(projected, parse_dotted(dotted))
+    return projected
+
+
 def reconcile_hash(
     left_run: Path | str,
     right_run: Path | str,
@@ -388,25 +432,72 @@ def _reconcile_records(
     if _is_config_field_hash(gate, hashes, config_hash_name):
         cfg_a = _load_resolved_yaml(left.run_dir)
         cfg_b = _load_resolved_yaml(right.run_dir)
-        if cfg_a is not None and cfg_b is not None:
-            diff_level: ComparisonLevel = "behavioral" if root_type is not None else "literal"
-            cmp = compare_configs(
-                (cfg_a, cfg_b),
-                labels=(left.label, right.label),
-                level=diff_level,
-                root_type=root_type,
+        if cfg_a is None or cfg_b is None:
+            return ReconciliationResult(
+                gate=gate,
+                status="unreconcilable",
+                method="unreconcilable",
+                detail=(
+                    f"{gate!r} recipe versions differ (v{a.version} vs v{b.version}) "
+                    "and resolved.yaml is unavailable for tree diffing"
+                ),
             )
-            if not cmp.differences:
+
+        decl = (
+            hashes.declaration(gate)
+            if hashes is not None and gate in hashes.names
+            else None
+        )
+        if isinstance(decl, FieldHash):
+            inc_a = _resolve_field_hash_include(decl, left)
+            inc_b = _resolve_field_hash_include(decl, right)
+            if inc_a is None or inc_b is None:
+                return ReconciliationResult(
+                    gate=gate,
+                    status="unreconcilable",
+                    method="unreconcilable",
+                    detail=(
+                        f"{gate!r} is command-scoped and no include set matches "
+                        f"run command(s) for {left.label!r}/{right.label!r}"
+                    ),
+                )
+            try:
+                if root_type is not None:
+                    model_a = root_type.model_validate(dict(cfg_a))
+                    model_b = root_type.model_validate(dict(cfg_b))
+                    proj_a = project_model(model_a, include=inc_a, exclude=decl.exclude)
+                    proj_b = project_model(model_b, include=inc_b, exclude=decl.exclude)
+                    mode_label = "scoped behavioral"
+                else:
+                    proj_a = _project_raw_field_hash(
+                        cfg_a, include=inc_a, exclude=decl.exclude
+                    )
+                    proj_b = _project_raw_field_hash(
+                        cfg_b, include=inc_b, exclude=decl.exclude
+                    )
+                    mode_label = "scoped literal"
+            except (ValidationError, RefusalError, DeclarationError, ValueError) as exc:
+                return ReconciliationResult(
+                    gate=gate,
+                    status="unreconcilable",
+                    method="unreconcilable",
+                    detail=(
+                        f"{gate!r} recipe v{a.version} vs v{b.version} cannot be "
+                        f"reconciled against current schema: {exc}"
+                    ),
+                )
+            diffs = _diff_mappings((proj_a, proj_b))
+            if not diffs:
                 return ReconciliationResult(
                     gate=gate,
                     status="reconciled_match",
                     method="resolved_tree_diff",
                     detail=(
                         f"reconciled {gate!r} recipe v{a.version} vs v{b.version} "
-                        f"via {diff_level} resolved.yaml comparison"
+                        f"via {mode_label} resolved.yaml comparison"
                     ),
                 )
-            diff_paths = ", ".join(d.path for d in cmp.differences[:5])
+            diff_paths = ", ".join(d.path for d in diffs[:5])
             return ReconciliationResult(
                 gate=gate,
                 status="reconciled_mismatch",
@@ -416,13 +507,43 @@ def _reconcile_records(
                     f"resolved.yaml at: {diff_paths}"
                 ),
             )
+
+        diff_level: ComparisonLevel = "behavioral" if root_type is not None else "literal"
+        try:
+            cmp = compare_configs(
+                (cfg_a, cfg_b),
+                labels=(left.label, right.label),
+                level=diff_level,
+                root_type=root_type,
+            )
+        except (ValidationError, RefusalError, DeclarationError) as exc:
+            return ReconciliationResult(
+                gate=gate,
+                status="unreconcilable",
+                method="unreconcilable",
+                detail=(
+                    f"{gate!r} recipe v{a.version} vs v{b.version} cannot be "
+                    f"reconciled against current schema: {exc}"
+                ),
+            )
+        if not cmp.differences:
+            return ReconciliationResult(
+                gate=gate,
+                status="reconciled_match",
+                method="resolved_tree_diff",
+                detail=(
+                    f"reconciled {gate!r} recipe v{a.version} vs v{b.version} "
+                    f"via {diff_level} resolved.yaml comparison"
+                ),
+            )
+        diff_paths = ", ".join(d.path for d in cmp.differences[:5])
         return ReconciliationResult(
             gate=gate,
-            status="unreconcilable",
-            method="unreconcilable",
+            status="reconciled_mismatch",
+            method="resolved_tree_diff",
             detail=(
-                f"{gate!r} recipe versions differ (v{a.version} vs v{b.version}) "
-                "and resolved.yaml is unavailable for tree diffing"
+                f"{gate!r} recipe v{a.version} vs v{b.version} differ in "
+                f"resolved.yaml at: {diff_paths}"
             ),
         )
 

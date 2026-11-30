@@ -643,3 +643,46 @@ def test_compare_command_refuses_ambiguous_names(compare_app, tmp_path):
     out = RUNNER.invoke(compare_app, ["compare", "configA", "@default"])
     assert out.exit_code == 1
     assert "ambiguous" in out.output and "-c/--config" in out.output
+
+
+def test_resolve_positional_run_ref_accepts_valid_shapes_and_refuses_invalid(tmp_path):
+    from honbu.cli import resolve_positional_run_ref
+
+    run = tmp_path / "runs" / "r1"
+    (run / "config" / "2").mkdir(parents=True)
+    (run / "manifest.json").write_text("{}\n")
+    (run / "config" / "resolved.yaml").write_text("epochs: 10\n")
+    (run / "config" / "composed.yaml").write_text("epochs: 10\n")
+    (run / "config" / "2" / "resolved.yaml").write_text("epochs: 20\n")
+
+    assert resolve_positional_run_ref(run) == run.resolve()
+    assert resolve_positional_run_ref(run / "config" / "resolved.yaml") == (
+        run / "config" / "resolved.yaml"
+    ).resolve()
+    assert resolve_positional_run_ref(run / "config" / "2" / "resolved.yaml") == (
+        run / "config" / "2" / "resolved.yaml"
+    ).resolve()
+
+    # Authored YAML/YML files (and composed.yaml) are refused citing standalone_hint.
+    authored = tmp_path / "custom.yaml"
+    authored.write_text("epochs: 5\n")
+    hint = "myapp eval -c <path> --checkpoint <ckpt>"
+    for bad in (authored, tmp_path / "other.yml", run / "config" / "composed.yaml"):
+        with pytest.raises(RefusalError, match="authored YAML") as exc:
+            resolve_positional_run_ref(bad, standalone_hint=hint)
+        assert hint in str(exc.value)
+
+    # Directory missing manifest.json (e.g., sweep dir) is refused.
+    sweep_dir = tmp_path / "sweeps" / "s1"
+    (sweep_dir / "config").mkdir(parents=True)
+    (sweep_dir / "config" / "resolved.yaml").write_text("epochs: 1\n")
+    with pytest.raises(RefusalError, match="manifest.json"):
+        resolve_positional_run_ref(sweep_dir)
+    with pytest.raises(RefusalError, match="manifest.json"):
+        resolve_positional_run_ref(sweep_dir / "config" / "resolved.yaml")
+
+    # Nonexistent path and empty string are refused cleanly.
+    with pytest.raises(RefusalError, match="does not exist"):
+        resolve_positional_run_ref(tmp_path / "nope")
+    with pytest.raises(RefusalError, match="empty"):
+        resolve_positional_run_ref("   ")

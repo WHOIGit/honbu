@@ -389,6 +389,12 @@ def compose_config(
     ).config
 
 
+def _quote_hydra_list_item(raw: str) -> str:
+    """Quote one string element for a Hydra override list literal."""
+    escaped = raw.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
 def compose_with_choices(
     spec: ComposeSpec,
     *,
@@ -419,7 +425,7 @@ def compose_with_choices(
     # primary config is the highest-precedence one, and a --config-dir overlay
     # shadows only groups that directory lacks. An overlay wanting to win outright
     # ships its own config.yaml, which makes it the primary.
-    searchpath = [str(path) for path in search if path != primary]
+    searchpath = [_quote_hydra_list_item(str(path)) for path in search if path != primary]
     full = list(overrides)
     if searchpath:
         full.insert(0, f"hydra.searchpath=[{','.join(searchpath)}]")

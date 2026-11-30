@@ -630,3 +630,112 @@ def test_an_optionally_typed_output_block_still_anchors_to_the_output_root(tmp_p
     assert res.target is not None
     assert res.target.is_relative_to((tmp_path / "runs").resolve())
     assert not res.portable.training_outputs.dir.is_absolute()
+
+
+def test_augment_target_command_validation_and_portable_vs_absolute_resolution(tmp_path):
+    from honbu.flow import CommandRegistry
+
+    class EvalOutputs(OutputBlock):
+        dir_template: str | None = "evals/{epochs}"
+        metrics: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("metrics")))
+
+    class DualRoot(Root):
+        eval_outputs: EvalOutputs = Field(default_factory=EvalOutputs)
+
+    eval_target = TargetSpec("eval_outputs.dir_template", "eval_outputs.dir", "output_root")
+
+    # CommandRegistry refuses augment_target when mode != "augment" and validates paths.
+    bad_mode = CommandSpec(
+        name=("train",), mode="produce", target=TARGET, augment_target=eval_target
+    )
+    with pytest.raises(DeclarationError, match="augment_target"):
+        CommandRegistry([bad_mode], root_type=DualRoot)
+
+    bad_path = CommandSpec(
+        name=("eval",),
+        mode="augment",
+        target=TARGET,
+        augment_target=TargetSpec("missing.dir_template", "missing.dir", "output_root"),
+        config_sources=("resolved",),
+    )
+    with pytest.raises(DeclarationError, match="not a field"):
+        CommandRegistry([bad_path], root_type=DualRoot)
+
+    eval_cmd = CommandSpec(
+        name=("eval",),
+        mode="augment",
+        target=TARGET,
+        augment_target=eval_target,
+        scope=("eval_outputs",),
+        config_sources=("resolved",),
+        hashes=("config_hash",),
+    )
+    CommandRegistry([eval_cmd], root_type=DualRoot)
+
+    existing = (tmp_path / "runs" / "reef-v3" / "earlier").resolve()
+
+    # 1. Templated augment_target stays relative in portable, absolute under run dir in config.
+    res = resolve(
+        COMPOSED,
+        root_type=DualRoot,
+        command=eval_cmd,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=existing,
+    )
+    assert res.portable.eval_outputs.dir == Path("evals/10")
+    assert res.portable.eval_outputs.metrics.dir == Path("metrics")
+    assert res.config.eval_outputs.dir == existing / "evals" / "10"
+    assert res.config.eval_outputs.metrics.dir == existing / "evals" / "10" / "metrics"
+
+    # 2. Absolute literal inside existing_target relativizes cleanly in portable.
+    inside = existing / "evals" / "custom"
+    res_abs = resolve(
+        {**COMPOSED, "eval_outputs": {"dir": str(inside)}},
+        root_type=DualRoot,
+        command=eval_cmd,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=existing,
+    )
+    assert res_abs.portable.eval_outputs.dir == Path("evals/custom")
+    assert res_abs.config.eval_outputs.dir == inside
+
+    # 3. cwd-relative path inside existing_target relativizes; outside stays absolute.
+    res_cwd_in = resolve(
+        {**COMPOSED, "eval_outputs": {"dir": "./runs/reef-v3/earlier/evals/rel"}},
+        root_type=DualRoot,
+        command=eval_cmd,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=existing,
+    )
+    assert res_cwd_in.portable.eval_outputs.dir == Path("evals/rel")
+    assert res_cwd_in.config.eval_outputs.dir == existing / "evals" / "rel"
+
+    res_cwd_out = resolve(
+        {**COMPOSED, "eval_outputs": {"dir": "./outside/evals"}},
+        root_type=DualRoot,
+        command=eval_cmd,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=existing,
+    )
+    assert res_cwd_out.portable.eval_outputs.dir == (tmp_path / "outside" / "evals").resolve()
+
+    # 4. Authoring both dir and dir_template on augment_target refuses when replay=False.
+    with pytest.raises(RefusalError, match="both authored"):
+        resolve(
+            {**COMPOSED, "eval_outputs": {"dir": "evals/a", "dir_template": "evals/{epochs}"}},
+            root_type=DualRoot,
+            command=eval_cmd,
+            hashes=HASHES,
+            context=CONTEXT,
+            cwd=tmp_path,
+            existing_target=existing,
+            replay=False,
+        )

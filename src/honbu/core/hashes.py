@@ -226,12 +226,30 @@ def project_model(
     they inherit Honbu's marker exclusions (portable paths, derived identities,
     templates, directives — containers included) automatically rather than
     maintaining hand-written exclusion lists.
+
+    Every dotted path in ``include`` (when supplied) and ``exclude`` is checked
+    against ``type(model)`` via :func:`declared_path_exists`, raising
+    :class:`~honbu.errors.DeclarationError` on typos or unknown fields.
     """
+    model_type = type(model)
+    for dotted in (*(include or ()), *exclude):
+        try:
+            exists = declared_path_exists(model_type, dotted)
+        except ValueError as exc:
+            raise DeclarationError(
+                f"project_model() declares invalid path {dotted!r} for "
+                f"{model_type.__name__}: {exc}"
+            ) from None
+        if not exists:
+            raise DeclarationError(
+                f"project_model() declares path {dotted!r}, which is not a field of "
+                f"{model_type.__name__}"
+            )
     dumped = model.model_dump(mode="json", exclude_none=True)
     source = select_paths(dumped, include) if include is not None else dumped
     for dotted in exclude:
         prune_path(source, parse_dotted(dotted))
-    for path in excluded_source_paths(type(model)):
+    for path in excluded_source_paths(model_type):
         prune_path(source, path)
     return source
 

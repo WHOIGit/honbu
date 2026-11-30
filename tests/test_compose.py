@@ -543,3 +543,28 @@ def test_resolved_and_fork_snapshots_stay_self_contained(tmp_path, monkeypatch):
     for source in ("resolved", "fork"):
         with pytest.raises(RefusalError, match="composition failed"):
             load_config(source, tmp_path / "runs" / "r1", project=project, cwd=tmp_path)
+
+
+def test_searchpath_quotes_directories_with_spaces_commas_equals_and_brackets(tmp_path):
+    """Overlay paths containing Hydra override metacharacters must compose cleanly."""
+    from honbu.flow.compose import _quote_hydra_list_item
+
+    assert _quote_hydra_list_item(r"a\b'c") == r"'a\\b\'c'"
+
+    (tmp_path / "configs" / "data").mkdir(parents=True)
+    (tmp_path / "configs" / "config.yaml").write_text(
+        "defaults:\n  - _self_\n  - data: local\nexperiment:\n  name: base\n"
+    )
+    (tmp_path / "configs" / "data" / "local.yaml").write_text("uri: ./local\n")
+
+    tricky = tmp_path / "dir with spaces,comma=eq[1]"
+    (tricky / "data").mkdir(parents=True)
+    (tricky / "data" / "special.yaml").write_text("uri: ./from-tricky\n")
+
+    composed = compose_config(
+        ComposeSpec(packaged=None, local="configs"),
+        extra_dirs=[tricky],
+        overrides=["data=special"],
+        cwd=tmp_path,
+    )
+    assert composed["data"]["uri"] == "./from-tricky"

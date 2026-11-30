@@ -417,3 +417,58 @@ def test_typer_materialize_command_from_file(tmp_path, monkeypatch):
     assert missing.exit_code == 1
     assert "does not exist" in missing.output
     assert "Traceback" not in missing.output
+
+
+def test_typer_materialize_command_from_file_propagates_scope_excludes(tmp_path, monkeypatch):
+    _make_packaged_tree(tmp_path, "from_excl_pkg")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    authored = tmp_path / "study.yaml"
+    authored.write_text(
+        "defaults:\n  - _self_\n  - data: remote\n  - model: small\n"
+    )
+    app = typer.Typer()
+    app.command("init")(
+        build_materialize_command(
+            compose_spec=ComposeSpec(packaged="from_excl_pkg"),
+            scopes={
+                "starter": MaterializationScope(
+                    "starter",
+                    roots=(MaterializationRoot("config"),),
+                    exclude=("data/*",),
+                )
+            },
+            defaults=("starter",),
+            default_destination=tmp_path / "out_excl",
+        )
+    )
+    runner = CliRunner()
+    res = runner.invoke(app, ["--from", str(authored)])
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "out_excl" / "model" / "small.yaml").is_file()
+    assert not (tmp_path / "out_excl" / "data" / "remote.yaml").exists()
+
+
+def test_file_drift_to_dict_matches_expected_shape(tmp_path, monkeypatch):
+    from honbu.materialize import file_drift_to_dict
+
+    _make_packaged_tree(tmp_path, "fdrift_dict_pkg")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    local = tmp_path / "local_cfg"
+    (local / "model").mkdir(parents=True)
+    (local / "config.yaml").write_text((tmp_path / "fdrift_dict_pkg" / "config.yaml").read_text())
+    (local / "model" / "small.yaml").write_text("width: 99\n")
+    (local / "custom.yaml").write_text("extra: 1\n")
+
+    drift = materialized_file_drift(
+        local, compose_spec=ComposeSpec(packaged="fdrift_dict_pkg"), exclude=("AGENTS.md",)
+    )
+    payload = file_drift_to_dict(drift)
+    assert payload["local_root"] == str(local.resolve())
+    assert payload["packaged_root"] == str((tmp_path / "fdrift_dict_pkg").resolve())
+    assert payload["has_drift"] is True
+    assert payload["modified"] == ["model/small.yaml"]
+    assert payload["unchanged"] == ["config.yaml"]
+    assert payload["local_only"] == ["custom.yaml"]
+    assert "data/local.yaml" in payload["packaged_only"]

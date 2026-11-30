@@ -339,3 +339,73 @@ def test_compare_sweep_rolls_up_active_children_with_axis_values_and_missing(tmp
     assert rollup.ranked[0].axis_values == {"epochs": 20}
     assert len(rollup.unranked) == 1
     assert rollup.unranked[0].state == "missing"
+
+
+def test_reconcile_scoped_field_hash_and_incompatible_schema_unreconcilable(tmp_path):
+    scoped_hashes = HashRegistry(
+        [
+            FieldHash("config_hash", include={"train": ["experiment", "epochs"]}, version="1"),
+            FieldHash("lr_hash", include=["lr"], version="1"),
+        ],
+        root_type=Root,
+    )
+    scoped_project = ProjectSpec(
+        root_type=Root,
+        compose_spec=ComposeSpec(packaged=None),
+        hashes=scoped_hashes,
+    )
+    scoped_cmd = CommandSpec(
+        name=("train",),
+        target=TARGET,
+        hashes=("config_hash", "lr_hash"),
+        steps=(StepSpec("fit"),),
+    )
+
+    def _run(subdir: str, *, epochs: int, lr: float) -> Path:
+        composed = {"experiment": {"name": "reef"}, "epochs": epochs, "lr": lr}
+        res = resolve(
+            composed,
+            command=scoped_cmd,
+            project=scoped_project,
+            context=CONTEXT,
+            cwd=tmp_path / subdir,
+        )
+        with open_run(res, composed=composed, project=scoped_project, argv_text="train") as run:
+            with run.step("fit"):
+                pass
+            return run.run_dir
+
+    r1 = _run("s1", epochs=10, lr=0.1)
+    r2 = _run("s2", epochs=20, lr=0.1)
+
+    # Bump recipe version on r2 for both hashes.
+    for hname in ("config_hash", "lr_hash"):
+        p = r2 / "config" / "hashes" / f"{hname}.json"
+        raw = json.loads(p.read_text())
+        raw["version"] = "2"
+        raw["value"] = f"sha256:v2_{hname}"
+        p.write_text(json.dumps(raw))
+
+    # lr_hash only includes 'lr', which matches (0.1 vs 0.1) despite epochs differing!
+    lr_rec = reconcile_hash(r1, r2, gate="lr_hash", project=scoped_project)
+    assert lr_rec.status == "reconciled_match"
+    assert lr_rec.method == "resolved_tree_diff"
+
+    # Command-scoped config_hash includes 'epochs', which differs (10 vs 20).
+    cfg_rec = reconcile_hash(r1, r2, gate="config_hash", project=scoped_project)
+    assert cfg_rec.status == "reconciled_mismatch"
+    assert cfg_rec.method == "resolved_tree_diff"
+    assert "epochs" in cfg_rec.detail
+
+    # Incompatible historical schema (extra unknown field) returns unreconcilable.
+    resolved_path = r2 / "config" / "resolved.yaml"
+    resolved_path.write_text(resolved_path.read_text() + "legacy_removed_field: 42\n")
+    unrec = reconcile_hash(r1, r2, gate="lr_hash", project=scoped_project)
+    assert unrec.status == "unreconcilable"
+    assert unrec.method == "unreconcilable"
+
+    compat = check_run_compatibility(
+        [r1, r2], gates=("lr_hash",), project=scoped_project, on_unreconcilable="warn"
+    )
+    assert compat.unreconcilable_gates == ("lr_hash",)
+    assert compat.warnings

@@ -275,6 +275,87 @@ def resolve_positional_config(
     )
 
 
+def resolve_positional_run_ref(
+    token: str | Path,
+    *,
+    standalone_hint: str = "-c <path> --checkpoint <ckpt>",
+) -> Path:
+    """Resolve a positional run reference to a validated run directory or ``resolved.yaml``.
+
+    Accepts three Honbu-produced shapes:
+    * ``<run_dir>`` (holding ``manifest.json`` and ``config/resolved.yaml``)
+    * ``<run_dir>/config/resolved.yaml`` (inside a run holding ``manifest.json``)
+    * ``<run_dir>/config/<N>/resolved.yaml`` (inside a run holding ``manifest.json``)
+
+    Refuses authored ``.yaml``/``.yml`` files (citing ``standalone_hint``) and
+    directories or paths that do not identify a valid Honbu run.
+    """
+    from honbu.flow.run import CONFIG_DIRNAME, RESOLVED_NAME
+
+    text = str(token).strip()
+    if not text:
+        raise RefusalError("an empty run reference was given")
+    candidate = Path(text)
+
+    if candidate.is_file():
+        resolved = candidate.resolve()
+        if resolved.name == RESOLVED_NAME:
+            holder = resolved.parent
+            if holder.name == CONFIG_DIRNAME:
+                run_dir = holder.parent
+                if (run_dir / MANIFEST_NAME).is_file():
+                    return resolved
+                raise RefusalError(
+                    f"{text!r} is not inside a valid run directory "
+                    f"(missing {MANIFEST_NAME} in {run_dir}); "
+                    f"pass a run directory or run standalone with: {standalone_hint}"
+                )
+            if holder.name.isdigit() and holder.parent.name == CONFIG_DIRNAME:
+                run_dir = holder.parent.parent
+                if (run_dir / MANIFEST_NAME).is_file():
+                    return resolved
+                raise RefusalError(
+                    f"{text!r} is not inside a valid run directory "
+                    f"(missing {MANIFEST_NAME} in {run_dir}); "
+                    f"pass a run directory or run standalone with: {standalone_hint}"
+                )
+        if candidate.suffix.lower() in {".yaml", ".yml"}:
+            raise RefusalError(
+                f"{text!r} is an authored YAML file, not a run directory; "
+                f"pass a run directory or run standalone with: {standalone_hint}"
+            )
+        raise RefusalError(
+            f"{text!r} is not a run directory or {CONFIG_DIRNAME}/{RESOLVED_NAME}; "
+            f"pass a run directory or run standalone with: {standalone_hint}"
+        )
+
+    if candidate.is_dir():
+        resolved = candidate.resolve()
+        has_resolved = (resolved / CONFIG_DIRNAME / RESOLVED_NAME).is_file()
+        has_manifest = (resolved / MANIFEST_NAME).is_file()
+        if has_resolved and has_manifest:
+            return resolved
+        missing: list[str] = []
+        if not has_manifest:
+            missing.append(MANIFEST_NAME)
+        if not has_resolved:
+            missing.append(f"{CONFIG_DIRNAME}/{RESOLVED_NAME}")
+        raise RefusalError(
+            f"{resolved} is not a run directory (missing {', '.join(missing)}); "
+            f"pass a run directory or run standalone with: {standalone_hint}"
+        )
+
+    if candidate.suffix.lower() in {".yaml", ".yml"}:
+        raise RefusalError(
+            f"{text!r} is an authored YAML file, not a run directory; "
+            f"pass a run directory or run standalone with: {standalone_hint}"
+        )
+    raise RefusalError(
+        f"{text!r} is not a run directory (path does not exist); "
+        f"pass a run directory or run standalone with: {standalone_hint}"
+    )
+
+
 @contextmanager
 def exit_on_refusal(
     *,

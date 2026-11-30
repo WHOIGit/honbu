@@ -192,8 +192,13 @@ def build_materialize_command(
                 # An ad-hoc scope holding just this root, under a name no project
                 # scope can collide with. Without --scope it replaces the defaults.
                 from_name = "--from"
+                combined_exclude = tuple(
+                    dict.fromkeys(pat for s in scopes.values() for pat in s.exclude)
+                )
                 all_scopes[from_name] = MaterializationScope(
-                    from_name, roots=(MaterializationRoot.from_file(from_file),)
+                    from_name,
+                    roots=(MaterializationRoot.from_file(from_file),),
+                    exclude=combined_exclude,
                 )
                 selected.append(from_name)
             plan = plan_materialization(

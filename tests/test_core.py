@@ -1247,3 +1247,86 @@ def test_target_refusals_are_flag_agnostic_with_optional_cli_hint_and_file_leaf(
         prepare_scope(target, (leaf_file,), containment_root=root)
     prepare_scope(target, (leaf_file,), containment_root=root, clobber=True)
     assert leaf_file.is_dir()
+
+
+def test_union_container_check_field_path_and_discriminated_arms():
+    from honbu.core import container_element_model, container_element_models
+
+    class StepA(StrictModel):
+        kind: Literal["a"] = "a"
+        alpha: float = 0.5
+
+    class StepB(StrictModel):
+        kind: Literal["b"] = "b"
+        beta: int = 2
+
+    class HeadA(StrictModel):
+        mode: Literal["cls"] = "cls"
+        classes: int = 3
+
+    class HeadB(StrictModel):
+        mode: Literal["reg"] = "reg"
+        bins: int = 10
+
+    class PipelineRoot(StrictModel):
+        steps: list[StepA | StepB] = Field(default_factory=list)
+        heads: dict[str, HeadA | HeadB] = Field(default_factory=dict)
+
+    # container_element_models returns all union arms; container_element_model stays single-model.
+    assert container_element_models(list[StepA | StepB]) == ((StepA, StepB), "index")
+    assert container_element_models(dict[str, HeadA | HeadB] | None) == ((HeadA, HeadB), "key")
+    assert container_element_model(list[StepA | StepB]) == (None, "")
+    assert container_element_model(list[StepA]) == (StepA, "index")
+
+    # Container traversal off refuses reaching inside union containers.
+    closed = check_field_path(PipelineRoot, "heads.species.classes")
+    assert closed is not None and closed.kind == "not_traversable"
+    with pytest.raises(ValueError, match="dotted field path"):
+        check_field_path(PipelineRoot, "steps.0.alpha")
+
+    # Schema-only check (data=None) accepts fields from either union arm, refuses typos.
+    assert check_field_path(PipelineRoot, "steps.0.alpha", traverse_containers=True) is None
+    assert check_field_path(PipelineRoot, "steps.0.beta", traverse_containers=True) is None
+    typo = check_field_path(PipelineRoot, "steps.0.gamma", traverse_containers=True)
+    assert typo is not None and typo.kind == "unknown_field" and typo.segment == "gamma"
+
+    # With data supplied, Literal discriminators narrow validation to the matching arm.
+    data = {
+        "steps": [{"kind": "a", "alpha": 0.2}, {"kind": "b", "beta": 4}],
+        "heads": {"species": {"mode": "cls", "classes": 5}, "size": {"mode": "reg", "bins": 8}},
+    }
+    assert (
+        check_field_path(PipelineRoot, "steps.0.alpha", data=data, traverse_containers=True)
+        is None
+    )
+    assert (
+        check_field_path(PipelineRoot, "steps.1.beta", data=data, traverse_containers=True)
+        is None
+    )
+    assert check_field_path(
+        PipelineRoot, "heads.species.classes", data=data, traverse_containers=True
+    ) is None
+    assert check_field_path(
+        PipelineRoot, "heads.size.bins", data=data, traverse_containers=True
+    ) is None
+
+    wrong_arm = check_field_path(PipelineRoot, "steps.0.beta", data=data, traverse_containers=True)
+    assert wrong_arm is not None
+    assert wrong_arm.kind == "unknown_field" and wrong_arm.segment == "beta"
+
+    wrong_map_arm = check_field_path(
+        PipelineRoot, "heads.species.bins", data=data, traverse_containers=True
+    )
+    assert wrong_map_arm is not None and wrong_map_arm.kind == "unknown_field"
+
+
+def test_project_model_rejects_unknown_or_invalid_include_and_exclude_paths():
+    from honbu import project_model
+
+    root = make_root()
+    with pytest.raises(DeclarationError, match="not a field"):
+        project_model(root, include=("name", "typo_field"))
+    with pytest.raises(DeclarationError, match="not a field"):
+        project_model(root, exclude=("training.nope",))
+    with pytest.raises(DeclarationError, match="invalid path"):
+        project_model(root, include=("",))

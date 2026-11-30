@@ -571,3 +571,80 @@ def render_comparison(comparison: Comparison) -> str:
     if comparison.opaque_hashes:
         lines.append(f"Opaque hashes: {', '.join(comparison.opaque_hashes)}")
     return "\n".join(lines)
+
+
+def _serialize_comparison_value(value: Any) -> Any:
+    if value is ABSENT:
+        return "<absent>"
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_serialize_comparison_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _serialize_comparison_value(v) for k, v in value.items()}
+    return value
+
+
+def _pack_comparison_values(
+    labels: Sequence[str],
+    values: Sequence[Any],
+    *,
+    values_as: Literal["dict", "list"],
+    serialize: bool = True,
+) -> dict[str, Any] | list[Any]:
+    items = [_serialize_comparison_value(v) for v in values] if serialize else list(values)
+    if values_as == "dict":
+        return dict(zip(labels, items))
+    return items
+
+
+def comparison_to_dict(
+    comparison: Comparison,
+    *,
+    values_as: Literal["dict", "list"] = "dict",
+) -> dict[str, Any]:
+    """Serialize a :class:`Comparison` into a JSON-ready dictionary.
+
+    ``ABSENT`` values serialize as ``"<absent>"`` and :class:`~pathlib.Path`
+    instances as ``str``. Pass ``values_as="dict"`` (default) for
+    ``{label: value}`` mappings or ``values_as="list"`` for positional lists
+    aligned with ``labels``.
+    """
+    if values_as not in ("dict", "list"):
+        raise RefusalError(f"values_as must be 'dict' or 'list', not {values_as!r}")
+    return {
+        "level": comparison.level,
+        "labels": list(comparison.labels),
+        "differences": [
+            {
+                "path": diff.path,
+                "values": _pack_comparison_values(
+                    comparison.labels, diff.values, values_as=values_as
+                ),
+                "moved_hashes": list(diff.moved_hashes),
+                "excluded": diff.excluded,
+            }
+            for diff in comparison.differences
+        ],
+        "residual_paths": list(comparison.residual_paths),
+        "opaque_hashes": list(comparison.opaque_hashes),
+        "hash_comparisons": [
+            {
+                "name": hc.name,
+                "equal": hc.equal,
+                "values": _pack_comparison_values(
+                    comparison.labels, hc.values, values_as=values_as, serialize=False
+                ),
+                "source_differences": [
+                    {
+                        "path": sdiff.path,
+                        "values": _pack_comparison_values(
+                            comparison.labels, sdiff.values, values_as=values_as
+                        ),
+                    }
+                    for sdiff in hc.source_differences
+                ],
+            }
+            for hc in comparison.hash_comparisons
+        ],
+    }

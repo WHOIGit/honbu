@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import UnionType
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
@@ -204,13 +204,17 @@ def traversable_submodel(annotation: Any) -> type[BaseModel] | None:
     return direct[0] if len(direct) == 1 else None
 
 
-def container_element_model(annotation: Any) -> tuple[type[BaseModel] | None, str]:
-    """The model a container's entries are, and whether it is keyed or indexed.
+def _direct_models(annotation: Any) -> tuple[type[BaseModel], ...]:
+    """Unique direct BaseModel subclasses reachable from ``annotation`` without a container step."""
+    return tuple(dict.fromkeys(model for steps, model in _descend(annotation) if not steps))
 
-    Returns ``(None, "")`` when the annotation is not a container of models. The
-    kind matters to the caller, not here: a mapping step consumes a *key* the
-    configuration chose, a sequence step consumes an *index*, and the two are
-    checked against composed data differently.
+
+def container_element_models(annotation: Any) -> tuple[tuple[type[BaseModel], ...], str]:
+    """The model(s) a container's entries may be, and whether it is keyed or indexed.
+
+    Returns ``((), "")`` when the annotation is not a container of models.
+    Supports union-of-models element types such as ``list[StepA | StepB]`` or
+    ``dict[str, HeadA | HeadB]``, unwrapping ``Optional``, unions, and ``Annotated``.
     """
     annotation = _unwrap(annotation)
     origin, args = get_origin(annotation), get_args(annotation)
@@ -218,18 +222,64 @@ def container_element_model(annotation: Any) -> tuple[type[BaseModel] | None, st
         for arg in args:
             if arg is type(None):
                 continue
-            model, kind = container_element_model(arg)
-            if model is not None:
-                return model, kind
-        return None, ""
+            models, kind = container_element_models(arg)
+            if models:
+                return models, kind
+        return (), ""
     if origin in (dict, Mapping) and len(args) == 2:
-        return traversable_submodel(args[1]), "key"
+        models = _direct_models(args[1])
+        return (models, "key") if models else ((), "")
     if origin in (list, tuple, Sequence):
+        collected: list[type[BaseModel]] = []
         for arg in args:
             if arg is Ellipsis:
                 continue
-            return traversable_submodel(arg), "index"
+            collected.extend(_direct_models(arg))
+        models = tuple(dict.fromkeys(collected))
+        return (models, "index") if models else ((), "")
+    return (), ""
+
+
+def container_element_model(annotation: Any) -> tuple[type[BaseModel] | None, str]:
+    """The single model a container's entries are, and whether it is keyed or indexed.
+
+    Returns ``(None, "")`` when the annotation is not a single-model container.
+    The kind matters to the caller, not here: a mapping step consumes a *key* the
+    configuration chose, a sequence step consumes an *index*, and the two are
+    checked against composed data differently.
+    """
+    models, kind = container_element_models(annotation)
+    if len(models) == 1:
+        return models[0], kind
     return None, ""
+
+
+def _literal_values(annotation: Any) -> tuple[Any, ...] | None:
+    """Allowed values if ``annotation`` is a ``Literal[...]``, else None."""
+    annotation = _unwrap(annotation)
+    if get_origin(annotation) is Literal:
+        return get_args(annotation)
+    return None
+
+
+def _matches_literal(value: Any, allowed: tuple[Any, ...]) -> bool:
+    return any(
+        (type(value) is bool) == (type(option) is bool) and value == option
+        for option in allowed
+    )
+
+
+def _arm_matches_data(arm: type[BaseModel], child_node: Any) -> bool:
+    """Whether a union arm's ``Literal[...]`` discriminators agree with ``child_node``."""
+    if not isinstance(child_node, Mapping):
+        return True
+    for field_name, field_info in arm.model_fields.items():
+        if field_name not in child_node:
+            continue
+        allowed = _literal_values(field_info.annotation)
+        if allowed is not None and not _matches_literal(child_node[field_name], allowed):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -292,8 +342,8 @@ def check_field_path(
         if index == len(segments) - 1:
             return None
 
-        element, kind = container_element_model(info.annotation)
-        if element is None:
+        elem_models, kind = container_element_models(info.annotation)
+        if not elem_models:
             current = traversable_submodel(info.annotation)
             index += 1
             continue
@@ -313,8 +363,53 @@ def check_field_path(
             node = node[int(entry)] if kind == "index" else node[entry]
         if index == len(segments) - 1:
             return None
-        current = element
-        index += 1
+        if len(elem_models) == 1:
+            current = elem_models[0]
+            index += 1
+            continue
+
+        remaining = ".".join(segments[index + 1 :])
+        child_data = node if (data is not None and isinstance(node, Mapping)) else None
+        matching_arms = tuple(
+            arm for arm in elem_models if _arm_matches_data(arm, child_data)
+        )
+        if not matching_arms:
+            arm_names = ", ".join(arm.__name__ for arm in elem_models)
+            return PathProblem(
+                dotted,
+                entry,
+                "unknown_field",
+                f"{dotted!r}: entry {entry!r} of {segment!r} does not match any of {arm_names}",
+            )
+
+        problems: list[PathProblem] = []
+        for arm in matching_arms:
+            sub_problem = check_field_path(
+                arm, remaining, data=child_data, traverse_containers=True
+            )
+            if sub_problem is None:
+                return None
+            problems.append(sub_problem)
+
+        if len(matching_arms) == 1:
+            sub = problems[0]
+            suffix = sub.message.removeprefix(f"{remaining!r}: ")
+            return PathProblem(dotted, sub.segment, sub.kind, f"{dotted!r}: {suffix}")
+
+        specific = next((p for p in problems if p.kind != "unknown_field"), None)
+        if specific is not None:
+            suffix = specific.message.removeprefix(f"{remaining!r}: ")
+            return PathProblem(
+                dotted, specific.segment, specific.kind, f"{dotted!r}: {suffix}"
+            )
+        first = problems[0]
+        arm_names = ", ".join(arm.__name__ for arm in matching_arms)
+        return PathProblem(
+            dotted,
+            first.segment,
+            "unknown_field",
+            f"{dotted!r}: none of {arm_names} has field {first.segment!r}",
+        )
 
     return None
 

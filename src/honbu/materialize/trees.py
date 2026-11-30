@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from honbu.core.canonical import file_digest
 from honbu.errors import DeclarationError, RefusalError
@@ -540,3 +540,16 @@ def render_file_drift(drift: FileDrift) -> str:
     for path in drift.packaged_only:
         lines.append(f"  packaged_only  {path}")
     return "\n".join(lines)
+
+
+def file_drift_to_dict(drift: FileDrift) -> dict[str, Any]:
+    """Serialize a :class:`FileDrift` into a JSON-ready dictionary."""
+    return {
+        "local_root": str(drift.local_root),
+        "packaged_root": str(drift.packaged_root),
+        "has_drift": drift.has_drift,
+        "modified": list(drift.modified),
+        "unchanged": list(drift.unchanged),
+        "local_only": list(drift.local_only),
+        "packaged_only": list(drift.packaged_only),
+    }

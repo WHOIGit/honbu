@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from honbu.core.canonical import hash_source
 from honbu.core.markers import check_field_path, excluded_source_paths, prune_path
 from honbu.errors import DeclarationError, RefusalError
-from honbu.flow.compose import ComposeSpec, compose_config
+from honbu.flow.compose import ComposeSpec, compose_config, compose_file
 from honbu.flow.project import ProjectSpec
 from honbu.sweeps.axes import expand, normalize_axes, normalize_covariant_axes, sweep_axes
 from honbu.sweeps.definitions import (
@@ -172,8 +172,9 @@ def _lookup(node: Mapping[str, Any], path: str) -> tuple[bool, Any]:
 
 
 def sweep_composers(
-    compose_spec: ComposeSpec,
+    compose_spec: ComposeSpec | None = None,
     *,
+    file_path: Path | str | None = None,
     overrides: Sequence[str] = (),
     extra_dirs: Sequence[Path | str] = (),
     cwd: Path | None = None,
@@ -182,8 +183,13 @@ def sweep_composers(
 
     Automatically forwards all non-sweep ``overrides`` and ``extra_dirs``, and
     translates nested dotted group paths to Hydra slash syntax
-    (``model.head`` → ``model/head=<option>`` and ``~model/head``).
+    (``model.head`` → ``model/head=<option>`` and ``~model/head``). When
+    ``file_path`` is supplied, composes through :func:`compose_file` so authored
+    file roots keep their own directory primary with ``compose_spec`` as fallback.
     """
+    if compose_spec is None and file_path is None:
+        raise DeclarationError("sweep_composers() requires compose_spec or file_path")
+
     base_overrides = [
         token
         for token in overrides
@@ -194,25 +200,33 @@ def sweep_composers(
     def _group_syntax(dotted: str) -> str:
         return dotted.replace(".", "/")
 
+    def _compose(extra_overrides: Sequence[str]) -> dict[str, Any]:
+        combined = [*base_overrides, *extra_overrides]
+        if file_path is not None:
+            return compose_file(
+                file_path,
+                overrides=combined,
+                extra_dirs=extra_dirs,
+                compose_spec=compose_spec,
+                cwd=cwd,
+            )
+        assert compose_spec is not None
+        return compose_config(
+            compose_spec,
+            overrides=combined,
+            extra_dirs=extra_dirs,
+            cwd=cwd,
+        )
+
     def compose_child(selections: Mapping[str, str]) -> dict[str, Any]:
         group_overrides = [
             f"{_group_syntax(group)}={option}"
             for group, option in selections.items()
         ]
-        return compose_config(
-            compose_spec,
-            overrides=[*base_overrides, *group_overrides],
-            extra_dirs=extra_dirs,
-            cwd=cwd,
-        )
+        return _compose(group_overrides)
 
     def compose_without(group: str) -> dict[str, Any]:
-        return compose_config(
-            compose_spec,
-            overrides=[*base_overrides, f"~{_group_syntax(group)}"],
-            extra_dirs=extra_dirs,
-            cwd=cwd,
-        )
+        return _compose([f"~{_group_syntax(group)}"])
 
     return compose_child, compose_without
 
@@ -260,6 +274,7 @@ def plan_sweep(
     root_type: type[BaseModel] | None = None,
     overrides: Sequence[str] = (),
     compose_spec: ComposeSpec | None = None,
+    file_path: Path | str | None = None,
     extra_dirs: Sequence[Path | str] = (),
     compose_without: Any = None,
     project: ProjectSpec | None = None,
@@ -267,10 +282,10 @@ def plan_sweep(
 ) -> SweepPlan:
     """Validate a sweep block and expand it. Refuses; never partially succeeds.
 
-    When ``compose_spec`` (or ``project``) is supplied and ``compose_without`` is
-    omitted, group-shadow composition is wired automatically via
-    :func:`sweep_composers`. Explicit ``compose_without`` stays available as an
-    escape hatch.
+    When ``compose_spec`` (or ``project``) or ``file_path`` is supplied and
+    ``compose_without`` is omitted, group-shadow composition is wired
+    automatically via :func:`sweep_composers`. Explicit ``compose_without``
+    stays available as an escape hatch.
     """
     resolved_root = (
         root_type if root_type is not None else (project.root_type if project else None)
@@ -283,9 +298,13 @@ def plan_sweep(
         else (project.compose_spec if project is not None else None)
     )
     without_cb = compose_without
-    if without_cb is None and spec is not None:
+    if without_cb is None and (spec is not None or file_path is not None):
         _, without_cb = sweep_composers(
-            spec, overrides=overrides, extra_dirs=extra_dirs, cwd=cwd
+            spec,
+            file_path=file_path,
+            overrides=overrides,
+            extra_dirs=extra_dirs,
+            cwd=cwd,
         )
 
     axes = sweep_axes(block, root_type=resolved_root)

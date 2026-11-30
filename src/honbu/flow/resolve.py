@@ -445,6 +445,91 @@ def _phase6_target(
     return absolute, tuple(warnings)
 
 
+def _phase6_augment_target(
+    config: BaseModel,
+    command: CommandSpec,
+    composed: Mapping[str, Any],
+    *,
+    existing_target: Path,
+    context: TemplateContext,
+    registry: TemplateRegistry,
+    unassigned: tuple[str, ...],
+    replay: bool,
+    cwd: Path,
+) -> tuple[str, ...]:
+    """Resolve an augmenting command's nested ``augment_target`` relative to ``existing_target``."""
+    aug_spec = command.augment_target
+    if aug_spec is None:
+        return ()
+
+    literal = _get(config, aug_spec.resolved)
+    template = _get(config, aug_spec.template)
+
+    if (
+        not replay
+        and _authored(composed, aug_spec.resolved)
+        and _authored(composed, aug_spec.template)
+    ):
+        raise RefusalError(
+            f"{aug_spec.resolved} and {aug_spec.template} are both authored; supply one or "
+            "the other. (A replayed resolved configuration legitimately carries "
+            "both, and is exempt.)"
+        )
+
+    warnings: list[str] = []
+    if literal is not None:
+        authored = _authored_value(composed, aug_spec.resolved)
+        text = str(authored) if authored is not None else str(literal)
+    elif template is not None:
+        referenced = template_value_paths(template)
+        for dotted in unassigned:
+            if dotted in referenced:
+                raise RefusalError(
+                    f"{command.invocation} augment target template names {dotted!r}, which is "
+                    "unassigned because its hash was not produced during resolution "
+                    "(deferred or unavailable). The output directory must be knowable "
+                    "before work begins."
+                )
+        rendered = render_template(
+            template,
+            config.model_dump(mode="json"),
+            context=context,
+            registry=registry,
+            path_fields=frozenset(
+                ".".join(p) for p in marked_field_paths(type(config), PathMarker)
+            ),
+        )
+        warnings.extend(rendered.warnings)
+        text = rendered.text
+    else:
+        raise RefusalError(
+            f"one of {aug_spec.resolved} or {aug_spec.template} must be set"
+        )
+
+    existing_abs = existing_target.resolve()
+    if is_cwd_relative(text):
+        resolved_path = (cwd / text).resolve()
+        try:
+            aug_rel = resolved_path.relative_to(existing_abs)
+        except ValueError:
+            aug_rel = resolved_path
+    else:
+        candidate = Path(text)
+        if candidate.is_absolute():
+            try:
+                aug_rel = candidate.resolve().relative_to(existing_abs)
+            except ValueError:
+                aug_rel = candidate
+        else:
+            aug_rel = candidate
+
+    _set(config, aug_spec.resolved, aug_rel)
+    refusal = path_length_refusal(anchor(aug_rel, base=existing_target))
+    if refusal is not None:
+        raise RefusalError(refusal)
+    return tuple(warnings)
+
+
 def _override_keys(overrides: Sequence[str]) -> frozenset[str]:
     keys: set[str] = set()
     for token in overrides:
@@ -472,12 +557,26 @@ def _phase7_leaves(
     cwd: Path,
     overridden_keys: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
-    """Resolve the target block's leaves. Each stays relative to its block."""
-    if command.target is None:
-        return ()
-    block_path = command.target.resolved.rsplit(".", 1)[0]
-    block = _get(config, block_path)
-    if not isinstance(block, OutputBlock):
+    """Resolve the target (and optional augment_target) block's leaves. Each stays relative."""
+    blocks: list[tuple[str, Path | None]] = []
+    seen_blocks: set[str] = set()
+    if command.target is not None:
+        t_block = command.target.resolved.rsplit(".", 1)[0]
+        blocks.append((t_block, target))
+        seen_blocks.add(t_block)
+    if command.augment_target is not None:
+        a_block = command.augment_target.resolved.rsplit(".", 1)[0]
+        if a_block not in seen_blocks:
+            aug_stored = _get(config, command.augment_target.resolved)
+            aug_anchor = (
+                anchor(Path(aug_stored), base=target)
+                if target is not None and aug_stored is not None
+                else (Path(aug_stored) if aug_stored is not None else target)
+            )
+            blocks.append((a_block, aug_anchor))
+            seen_blocks.add(a_block)
+
+    if not blocks:
         return ()
 
     path_fields = frozenset(
@@ -486,66 +585,75 @@ def _phase7_leaves(
     scope_set = set(command.scope)
     warnings: list[str] = []
 
-    for name, leaf in _iter_leaves(block):
-        leaf_path = f"{block_path}.{name}"
-        dir_path = f"{leaf_path}.dir"
-        tpl_path = f"{leaf_path}.dir_template"
-        authored_dir = _authored(composed, dir_path)
-        authored_tpl = _authored(composed, tpl_path)
+    for block_path, block_anchor in blocks:
+        block = _get(config, block_path)
+        if not isinstance(block, OutputBlock):
+            continue
 
-        if not replay and authored_dir and authored_tpl:
-            raise RefusalError(
-                f"{leaf_path} sets both dir and dir_template; author one"
+        for name, leaf in _iter_leaves(block):
+            leaf_path = f"{block_path}.{name}"
+            dir_path = f"{leaf_path}.dir"
+            tpl_path = f"{leaf_path}.dir_template"
+            authored_dir = _authored(composed, dir_path)
+            authored_tpl = _authored(composed, tpl_path)
+
+            if not replay and authored_dir and authored_tpl:
+                raise RefusalError(
+                    f"{leaf_path} sets both dir and dir_template; author one"
+                )
+
+            in_scope = (
+                leaf_path in scope_set
+                or dir_path in scope_set
+                or block_path in scope_set
             )
-
-        in_scope = leaf_path in scope_set or dir_path in scope_set
-        augment_rerender = (
-            replay
-            and command.mode == "augment"
-            and in_scope
-            and leaf.dir_template is not None
-            and dir_path not in overridden_keys
-        )
-        should_render = (
-            augment_rerender
-            or (
-                not replay
-                and authored_tpl
-                and not authored_dir
+            augment_rerender = (
+                replay
+                and command.mode == "augment"
+                and in_scope
                 and leaf.dir_template is not None
+                and dir_path not in overridden_keys
             )
-            or (leaf.dir is None and leaf.dir_template is not None)
-        )
-
-        if should_render:
-            assert leaf.dir_template is not None
-            rendered = render_template(
-                leaf.dir_template,
-                config.model_dump(mode="json"),
-                context=context,
-                registry=registry,
-                path_fields=path_fields,
-            )
-            warnings.extend(rendered.warnings)
-            text = rendered.text
-            leaf.dir = (cwd / text).resolve() if is_cwd_relative(text) else Path(text)
-        elif leaf.dir is not None:
-            authored = _authored_value(composed, dir_path)
-            text = str(authored) if authored is not None else str(leaf.dir)
-            if is_cwd_relative(text):
-                leaf.dir = (cwd / text).resolve()
-
-        if leaf.enabled and leaf.dir is None:
-            raise RefusalError(
-                f"{leaf_path} is enabled but has no directory; give it a "
-                "dir or a dir_template, or disable it"
+            should_render = (
+                augment_rerender
+                or (
+                    not replay
+                    and authored_tpl
+                    and not authored_dir
+                    and leaf.dir_template is not None
+                )
+                or (leaf.dir is None and leaf.dir_template is not None)
             )
 
-        if target is not None and leaf.dir is not None:
-            anchored = anchor(leaf.dir, base=target)
-            refusal = path_length_refusal(anchored)
-            if refusal is not None:
-                raise RefusalError(refusal)
+            if should_render:
+                assert leaf.dir_template is not None
+                rendered = render_template(
+                    leaf.dir_template,
+                    config.model_dump(mode="json"),
+                    context=context,
+                    registry=registry,
+                    path_fields=path_fields,
+                )
+                warnings.extend(rendered.warnings)
+                text = rendered.text
+                leaf.dir = (cwd / text).resolve() if is_cwd_relative(text) else Path(text)
+            elif leaf.dir is not None:
+                authored = _authored_value(composed, dir_path)
+                text = str(authored) if authored is not None else str(leaf.dir)
+                if is_cwd_relative(text):
+                    leaf.dir = (cwd / text).resolve()
+
+            if leaf.enabled and leaf.dir is None:
+                raise RefusalError(
+                    f"{leaf_path} is enabled but has no directory; give it a "
+                    "dir or a dir_template, or disable it"
+                )
+
+            if block_anchor is not None and leaf.dir is not None:
+                anchored = anchor(leaf.dir, base=block_anchor)
+                refusal = path_length_refusal(anchored)
+                if refusal is not None:
+                    raise RefusalError(refusal)
 
     return tuple(warnings)
 
@@ -570,11 +678,26 @@ def _absolute_view(portable: BaseModel, command: CommandSpec, *, root: Path) -> 
     target = anchor(Path(stored), base=root)
     _set(absolute, spec.resolved, target)
 
-    block = _get(absolute, spec.resolved.rsplit(".", 1)[0])
+    target_block_path = spec.resolved.rsplit(".", 1)[0]
+    block = _get(absolute, target_block_path)
     if isinstance(block, OutputBlock):
         for _, leaf in _iter_leaves(block):
             if leaf.dir is not None:
                 leaf.dir = anchor(leaf.dir, base=target)
+
+    if command.augment_target is not None:
+        aug_spec = command.augment_target
+        aug_block_path = aug_spec.resolved.rsplit(".", 1)[0]
+        if aug_block_path != target_block_path:
+            aug_stored = _get(absolute, aug_spec.resolved)
+            if aug_stored is not None:
+                aug_abs = anchor(Path(aug_stored), base=target)
+                _set(absolute, aug_spec.resolved, aug_abs)
+                aug_block = _get(absolute, aug_block_path)
+                if isinstance(aug_block, OutputBlock):
+                    for _, leaf in _iter_leaves(aug_block):
+                        if leaf.dir is not None:
+                            leaf.dir = anchor(leaf.dir, base=aug_abs)
     return absolute
 
 
@@ -685,6 +808,23 @@ def resolve(
             # rendered" would both discard the authored record and fork the
             # configuration index: an augmenting command over an unchanged
             # configuration must land on the same index as the run that produced it.
+        if command.augment_target is not None and (
+            command.target is None
+            or command.augment_target.resolved != command.target.resolved
+        ):
+            warnings.extend(
+                _phase6_augment_target(
+                    config,
+                    command,
+                    composed,
+                    existing_target=existing_target,
+                    context=ctx,
+                    registry=registry,
+                    unassigned=unassigned,
+                    replay=replay,
+                    cwd=base,
+                )
+            )
     else:
         target, target_warnings = _phase6_target(
             config,

@@ -35,7 +35,7 @@ from honbu.flow.commands import CommandSpec
 from honbu.flow.manifest import Manifest
 from honbu.flow.project import ProjectSpec
 from honbu.flow.resolve import Resolution, anchor
-from honbu.core.blocks import CONFIG_HASH_NAME, OutputBlock, OutputLeaf
+from honbu.core.blocks import CONFIG_HASH_NAME, OutputBlock, OutputLeaf, output_block_fields
 from honbu.core.canonical import canonical_bytes, hash_source
 from honbu.core.hashes import (
     HashEntry,
@@ -44,6 +44,7 @@ from honbu.core.hashes import (
     write_hash_entries,
 )
 from honbu.core.io import atomic_write_text
+from honbu.core.markers import WILDCARD, TemplatedMarker, marked_field_paths
 from honbu.core.paths import is_absolute_uri
 from honbu.core.targets import (
     RESUMABLE_STATES,
@@ -53,6 +54,7 @@ from honbu.core.targets import (
     read_existing_manifest,
     validate_destructive_target,
 )
+from honbu.core.templates import template_value_paths
 
 CONFIG_DIRNAME = "config"
 COMPOSED_NAME = "composed.yaml"
@@ -287,11 +289,18 @@ class Run:
             )
             for entry_id, entry in result.entries.items()
         }
-        write_hash_entries(self.config_dir, entries)
-        preserve_existing = (
-            self.command.mode == "augment"
-            and self.config_dir != config_dir_for(self.run_dir, 1)
-        )
+        preserve_existing = self.command.mode == "augment"
+        if preserve_existing and self.config_dir == config_dir_for(self.run_dir, 1):
+            on_disk = read_hash_entries(self.config_dir)
+            to_write = {
+                entry_id: entry
+                for entry_id, entry in entries.items()
+                if entry_id not in on_disk
+            }
+            if to_write:
+                write_hash_entries(self.config_dir, to_write)
+        else:
+            write_hash_entries(self.config_dir, entries)
         existing_hashes = self.manifest.data["hashes"]
         for entry_id, entry in entries.items():
             if preserve_existing and entry_id in existing_hashes:
@@ -532,6 +541,39 @@ def open_run(
         manifest.record_outcome(outstanding=run.outstanding_steps())
 
 
+def _rewrite_minted_run_id(model: Any, *, minted: str, saved: str) -> None:
+    """Replace a freshly minted ``run_id`` with ``saved`` in templated fields and leaves."""
+    model_type = type(model)
+    for path in marked_field_paths(model_type, TemplatedMarker):
+        if WILDCARD in path or path == ("runtime", "run_id"):
+            continue
+        parent: Any = model
+        for segment in path[:-1]:
+            parent = getattr(parent, segment, None)
+            if parent is None:
+                break
+        if parent is None or not hasattr(parent, path[-1]):
+            continue
+        value = getattr(parent, path[-1])
+        if isinstance(value, str) and minted in value:
+            setattr(parent, path[-1], value.replace(minted, saved))
+
+    for block_name in output_block_fields(model_type):
+        block = getattr(model, block_name, None)
+        if not isinstance(block, OutputBlock):
+            continue
+        for candidate in vars(block).values():
+            if not isinstance(candidate, OutputLeaf):
+                continue
+            if candidate.dir is None or not isinstance(candidate.dir_template, str):
+                continue
+            if "runtime.run_id" not in template_value_paths(candidate.dir_template):
+                continue
+            dir_text = str(candidate.dir)
+            if minted in dir_text:
+                candidate.dir = Path(dir_text.replace(minted, saved))
+
+
 def _preserve_resumed_run_id(
     resolution: Resolution,
     manifest: Manifest,
@@ -558,12 +600,16 @@ def _preserve_resumed_run_id(
         and hasattr(resolution.portable.runtime, "run_id")
     ):
         return resolution
-    if resolution.portable.runtime.run_id == saved_run_id:
+    minted = resolution.portable.runtime.run_id
+    if minted == saved_run_id:
         return resolution
     portable = resolution.portable.model_copy(deep=True)
     portable.runtime.run_id = saved_run_id
     config = resolution.config.model_copy(deep=True)
     config.runtime.run_id = saved_run_id
+    if isinstance(minted, str) and minted and isinstance(saved_run_id, str):
+        _rewrite_minted_run_id(portable, minted=minted, saved=saved_run_id)
+        _rewrite_minted_run_id(config, minted=minted, saved=saved_run_id)
     return replace(resolution, portable=portable, config=config)
 
 
@@ -676,7 +722,7 @@ def _prepare(
         if is_new or not cli_path.is_file():
             atomic_write_text(cli_path, argv_text.rstrip("\n") + "\n")
 
-    preserve_existing = command.mode == "augment" and index > 1
+    preserve_existing = command.mode == "augment"
     existing_hashes = manifest.data["hashes"]
     for name, entry in resolution.hashes.items():
         if preserve_existing and name in existing_hashes:
@@ -718,8 +764,12 @@ def _containment_root(resolution: Resolution) -> Path:
 
 
 def _scope_paths_for(resolution: Resolution, scope: Sequence[str]) -> tuple[Path, ...]:
-    root = _containment_root(resolution)
-    return tuple(anchor(path, base=root) for path in _scope_dirs(resolution, scope))
+    base = (
+        resolution.target.resolve()
+        if resolution.command.mode == "augment" and resolution.target is not None
+        else _containment_root(resolution)
+    )
+    return tuple(anchor(path, base=base) for path in _scope_dirs(resolution, scope))
 
 
 def bundle_bytes(resolution: Resolution) -> bytes:

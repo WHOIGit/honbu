@@ -25,6 +25,9 @@ peer areas stay behind explicit imports so importing ``honbu`` never pulls a lay
 a project did not ask for.
 """
 
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _package_version
+
 from honbu.core.blocks import (
     ExperimentConfig,
     HashedRuntimeConfig,
@@ -68,7 +71,10 @@ from honbu.errors import (
     TemplateError,
 )
 
-__version__ = "0.1.0.dev0"
+try:
+    __version__ = _package_version("honbu")
+except _PackageNotFoundError:
+    __version__ = "0.1.0.dev0"
 
 __all__ = [
     "ByteHash",

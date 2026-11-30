@@ -54,9 +54,9 @@ from honbu.compare import Objective, compare_runs, compare_sweep, render_run_com
 report = compare_runs(
     [run_a, run_b, run_c],
     gates=("dataset_hash",),
-    objective=Objective(metric="mse", direction="min"),
+    objective=Objective(metric="mse", direction="minimize"),
     project=PROJECT,
-    config_level="behavioral",
+    level="behavioral",
 )
 print(render_run_comparison(report))
 
@@ -64,7 +64,7 @@ print(render_run_comparison(report))
 sweep_report = compare_sweep(
     sweep_dir,
     gates=("dataset_hash",),
-    objective=Objective(metric="mse", direction="min"),
+    objective=Objective(metric="mse", direction="minimize"),
     project=PROJECT,
 )
 ```

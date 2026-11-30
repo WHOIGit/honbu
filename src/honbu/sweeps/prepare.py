@@ -271,6 +271,7 @@ def prepare_sweep(
     context: TemplateContext | None = None,
     templates: TemplateRegistry | None = None,
     compose_spec: ComposeSpec | None = None,
+    file_path: Path | str | None = None,
     extra_dirs: Sequence[Path | str] = (),
     compose_child: ComposeChild | None = None,
     compose_without: Any = None,
@@ -325,9 +326,15 @@ def prepare_sweep(
 
     child_cb = compose_child
     without_cb = compose_without
-    if spec is not None and (child_cb is None or without_cb is None):
+    if (spec is not None or file_path is not None) and (
+        child_cb is None or without_cb is None
+    ):
         built_child, built_without = sweep_composers(
-            spec, overrides=overrides, extra_dirs=extra_dirs, cwd=cwd
+            spec,
+            file_path=file_path,
+            overrides=overrides,
+            extra_dirs=extra_dirs,
+            cwd=cwd,
         )
         if child_cb is None:
             child_cb = built_child

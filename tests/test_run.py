@@ -1068,3 +1068,215 @@ def test_cli_txt_keeps_the_invocation_that_produced_each_configuration(tmp_path)
         argv="eval epochs=50", write_cli_txt=True,
     ) as second:
         assert (second.config_dir / "cli.txt").read_text() == "eval epochs=50\n"
+
+
+def test_augment_on_config_index_1_preserves_parent_wave1_and_wave2_hashes(tmp_path):
+    from honbu.core import read_hash_entries
+
+    hashes = HashRegistry(
+        [
+            FieldHash(
+                name="config_hash",
+                include={"train": ["experiment", "epochs"], "eval": ["experiment"]},
+            ),
+            SourceHash(
+                name="dataset_hash",
+                build=lambda ctx: {"version": "1", "rows": ctx.get("rows", 0)},
+                reads_inputs=True,
+            ),
+            SourceHash(
+                name="eval_metric_hash",
+                build=lambda ctx: {"version": "1", "split": ctx.get("split", "val")},
+                reads_inputs=True,
+            ),
+        ],
+        root_type=Root,
+    )
+    train_cmd = CommandSpec(
+        name=("train",),
+        target=TARGET,
+        hashes=("config_hash", "dataset_hash"),
+        steps=(StepSpec("fit"),),
+    )
+    eval_cmd = CommandSpec(
+        name=("eval",),
+        mode="augment",
+        target=TARGET,
+        config_sources=("resolved",),
+        scope=("training_outputs.figures",),
+        hashes=("config_hash", "dataset_hash", "eval_metric_hash"),
+    )
+
+    # Note: config_hash is bound to runtime.config_hash in Root; use a Root without
+    # FromHash so eval with different command-scoped config_hash lands on config index 1.
+    class PlainRoot(StrictModel):
+        experiment: ExperimentConfig
+        runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+        data: Data
+        epochs: int = 10
+        output_root: PortablePath = Path("./runs")
+        training_outputs: TrainingOutputs = Field(default_factory=TrainingOutputs)
+
+    res1 = resolve(
+        COMPOSED,
+        root_type=PlainRoot,
+        command=train_cmd,
+        hashes=hashes,
+        context=CONTEXT,
+        cwd=tmp_path,
+    )
+    with open_run(res1, composed=COMPOSED, hashes=hashes, argv_text="train") as first:
+        parent_ds = first.complete_hash("dataset_hash", inputs={"rows": 100})["dataset_hash"]
+        parent_cfg = first.hash("config_hash")
+        with first.step("fit"):
+            pass
+        run_dir = first.run_dir
+
+    # Augment lands on config index 1 with a different command-scoped config_hash
+    # and re-computes dataset_hash with different inputs, plus a brand-new hash.
+    res2 = resolve(
+        COMPOSED,
+        root_type=PlainRoot,
+        command=eval_cmd,
+        hashes=hashes,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=run_dir,
+    )
+    assert res2.digests["config_hash"] != parent_cfg
+
+    with open_run(res2, composed=COMPOSED, hashes=hashes, argv_text="eval") as aug:
+        assert aug.config_dir == config_dir_for(run_dir, 1)
+        aug.complete_hash("dataset_hash", inputs={"rows": 999})
+        eval_new = aug.complete_hash("eval_metric_hash", inputs={"split": "test"})[
+            "eval_metric_hash"
+        ]
+
+    manifest = Manifest.load(run_dir)
+    # Parent hashes are preserved on disk and in manifest even on config index 1.
+    assert manifest.data["hashes"]["config_hash"]["value"] == parent_cfg
+    assert manifest.data["hashes"]["dataset_hash"]["value"] == parent_ds.value
+    # Newly added hash is persisted on disk and recorded in manifest.
+    assert manifest.data["hashes"]["eval_metric_hash"]["value"] == eval_new.value
+    on_disk = read_hash_entries(config_dir_for(run_dir, 1))
+    assert on_disk["dataset_hash"].value == parent_ds.value
+    assert on_disk["eval_metric_hash"].value == eval_new.value
+
+
+def test_resume_keeps_run_id_templated_fields_and_leaves_consistent(tmp_path):
+    from honbu import TemplatedString
+
+    class RunIdOutputs(TrainingOutputs):
+        logs: OutputLeaf = Field(
+            default_factory=lambda: OutputLeaf(dir_template="logs/{runtime.run_id}")
+        )
+
+    class RunIdRoot(Root):
+        run_tag: TemplatedString = "tag-{runtime.run_id}"
+        training_outputs: RunIdOutputs = Field(default_factory=RunIdOutputs)
+
+    ctx1 = TemplateContext(
+        now_local=CONTEXT.now_local, now_utc=CONTEXT.now_utc, seed="aaaaaaaaaaaaaaaa"
+    )
+    ctx2 = TemplateContext(
+        now_local=CONTEXT.now_local, now_utc=CONTEXT.now_utc, seed="bbbbbbbbbbbbbbbb"
+    )
+    res1 = resolve(
+        COMPOSED, root_type=RunIdRoot, command=TRAIN, hashes=HASHES, context=ctx1, cwd=tmp_path
+    )
+    with open_run(res1, composed=COMPOSED, hashes=HASHES, argv_text="train") as first:
+        with first.step("prepare"):
+            pass
+        saved_id = first.config.runtime.run_id
+        run_dir = first.run_dir
+        assert first.config.run_tag == f"tag-{saved_id}"
+        assert first.resolution.portable.training_outputs.logs.dir == Path(f"logs/{saved_id}")
+
+    res2 = resolve(
+        COMPOSED, root_type=RunIdRoot, command=TRAIN, hashes=HASHES, context=ctx2, cwd=tmp_path
+    )
+    assert res2.config.runtime.run_id != saved_id
+    assert res2.config.run_tag != f"tag-{saved_id}"
+
+    with open_run(
+        res2, composed=COMPOSED, hashes=HASHES, argv_text="train --resume", resume=True
+    ) as second:
+        assert second.config.runtime.run_id == saved_id
+        assert second.config.run_tag == f"tag-{saved_id}"
+        assert second.resolution.portable.run_tag == f"tag-{saved_id}"
+        assert second.resolution.portable.training_outputs.logs.dir == Path(f"logs/{saved_id}")
+        assert second.config.training_outputs.logs.dir == run_dir / "logs" / saved_id
+        assert second.config_dir == config_dir_for(run_dir, 1)
+    assert not (run_dir / "config" / "2").exists()
+
+
+def test_augment_target_scope_clearing_anchors_relative_to_run_dir(tmp_path):
+    class EvalOutputs(OutputBlock):
+        dir_template: str | None = "evals/default"
+        plots: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("plots")))
+
+    class DualRoot(Root):
+        eval_outputs: EvalOutputs = Field(default_factory=EvalOutputs)
+
+    eval_target = TargetSpec("eval_outputs.dir_template", "eval_outputs.dir", "output_root")
+    eval_cmd = CommandSpec(
+        name=("eval",),
+        mode="augment",
+        target=TARGET,
+        augment_target=eval_target,
+        config_sources=("resolved",),
+        scope=("eval_outputs",),
+        hashes=("config_hash",),
+    )
+
+    res1 = resolve(
+        COMPOSED, root_type=DualRoot, command=TRAIN, hashes=HASHES, context=CONTEXT, cwd=tmp_path
+    )
+    with open_run(res1, composed=COMPOSED, hashes=HASHES, argv_text="train") as first:
+        ckpt = first.config.training_outputs.checkpoints.dir
+        ckpt.mkdir(parents=True, exist_ok=True)
+        (ckpt / "best.pt").write_text("weights")
+        run_dir = first.run_dir
+
+    # Seed stale file inside evals/default
+    stale = run_dir / "evals" / "default" / "old.txt"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("stale")
+
+    res2 = resolve(
+        COMPOSED,
+        root_type=DualRoot,
+        command=eval_cmd,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=run_dir,
+        replay=True,
+    )
+    assert res2.portable.eval_outputs.dir == Path("evals/default")
+    assert res2.config.eval_outputs.dir == run_dir / "evals" / "default"
+    assert res2.config.eval_outputs.plots.dir == run_dir / "evals" / "default" / "plots"
+
+    with open_run(res2, composed=COMPOSED, hashes=HASHES, clobber=True) as aug:
+        assert aug.config.eval_outputs.dir == run_dir / "evals" / "default"
+        assert not stale.exists()
+        assert (run_dir / "checkpoints" / "best.pt").read_text() == "weights"
+
+    # Relative scope paths on an augmenting run anchor against the run dir, not output_root.
+    from honbu.flow.run import _scope_paths_for
+
+    class UnmanagedRoot(DualRoot):
+        extra_outputs: OutputBlock = Field(
+            default_factory=lambda: OutputBlock(dir=Path("extra_leaf"))
+        )
+
+    res_rel = resolve(
+        COMPOSED,
+        root_type=UnmanagedRoot,
+        command=EVAL,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        existing_target=run_dir,
+    )
+    assert _scope_paths_for(res_rel, ("extra_outputs",)) == (run_dir / "extra_leaf",)

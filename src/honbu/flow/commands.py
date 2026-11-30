@@ -103,6 +103,9 @@ class CommandSpec:
     name: tuple[str, ...]
     mode: CommandMode = "produce"
     target: TargetSpec | None = None
+    #: Optional output block resolved relative to the augmented run directory.
+    #: Only valid when ``mode == "augment"``.
+    augment_target: TargetSpec | None = None
     #: Dotted paths an augmenting command may clear. Unused when ``mode`` is produce,
     #: where the target directory is the scope.
     scope: Sequence[str] = ()
@@ -212,6 +215,11 @@ class CommandRegistry:
                 f"{command.invocation} augments but declares no target to locate the "
                 "run directory it augments"
             )
+        if command.augment_target is not None and command.mode != "augment":
+            raise DeclarationError(
+                f"{command.invocation} declares augment_target, which is only valid "
+                "when mode == 'augment'"
+            )
         names = list(command.step_names)
         repeated = {name for name in names if names.count(name) > 1}
         if repeated:
@@ -248,6 +256,8 @@ class CommandRegistry:
         declared: list[str] = list(command.scope)
         if command.target is not None:
             declared.extend(command.target.paths)
+        if command.augment_target is not None:
+            declared.extend(command.augment_target.paths)
         for step in command.steps:
             declared.extend(step.scope)
         for dotted in declared:

@@ -338,3 +338,40 @@ def test_file_operand_inherits_the_project_search_path(tmp_path, monkeypatch):
         cwd=tmp_path,
     )
     assert result.differences[0].values == ("large", "small")
+
+
+def test_comparison_to_dict_supports_dict_and_list_shapes_and_serializes_absent_and_paths():
+    from honbu.compare import comparison_to_dict
+
+    cmp = compare_configs(
+        [{"a": Path("/tmp/x"), "b": 1}, {"a": Path("/tmp/y")}],
+        labels=("left", "right"),
+        level="literal",
+    )
+    as_dict = comparison_to_dict(cmp, values_as="dict")
+    assert as_dict["level"] == "literal"
+    assert as_dict["labels"] == ["left", "right"]
+    by_path = {item["path"]: item for item in as_dict["differences"]}
+    assert by_path["a"]["values"] == {"left": "/tmp/x", "right": "/tmp/y"}
+    assert by_path["b"]["values"] == {"left": 1, "right": "<absent>"}
+
+    as_list = comparison_to_dict(cmp, values_as="list")
+    by_path_list = {item["path"]: item for item in as_list["differences"]}
+    assert by_path_list["a"]["values"] == ["/tmp/x", "/tmp/y"]
+    assert by_path_list["b"]["values"] == [1, "<absent>"]
+
+    # Hash comparisons serialize with matching values_as shape.
+    hashes = HashRegistry([FieldHash("config_hash", include=["model"])], root_type=Root)
+    by_hash = compare_configs(
+        [FIRST, SECOND], labels=("a", "b"), level="by_hash", root_type=Root, hashes=hashes
+    )
+    hc_dict = comparison_to_dict(by_hash, values_as="dict")["hash_comparisons"][0]
+    assert set(hc_dict["values"]) == {"a", "b"}
+    assert hc_dict["source_differences"][0]["values"] == {"a": "small", "b": "large"}
+
+    hc_list = comparison_to_dict(by_hash, values_as="list")["hash_comparisons"][0]
+    assert isinstance(hc_list["values"], list) and len(hc_list["values"]) == 2
+    assert hc_list["source_differences"][0]["values"] == ["small", "large"]
+
+    with pytest.raises(RefusalError, match="values_as"):
+        comparison_to_dict(cmp, values_as="tuple")  # type: ignore[arg-type]

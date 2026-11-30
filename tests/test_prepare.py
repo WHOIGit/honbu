@@ -755,3 +755,77 @@ def test_prepare_sweep_built_in_compose_spec_and_child_warnings_deduplicated(tmp
     for child in prep.children:
         resolved_text = (child.run_dir / "config" / "resolved.yaml").read_text()
         assert "lr: 0.25" in resolved_text
+
+
+def test_prepare_sweep_and_plan_sweep_support_authored_file_path_with_group_axes(tmp_path):
+    from honbu.errors import DeclarationError
+    from honbu.flow import compose_file
+    from honbu.sweeps import plan_sweep, sweep_composers
+
+    with pytest.raises(DeclarationError, match="requires compose_spec or file_path"):
+        sweep_composers()
+
+    class DataCfg(StrictModel):
+        name: str
+        uri: PortablePath
+
+    class FileGroupRoot(Root):
+        data: DataCfg
+
+    # Packaged/local fallback tree holds group options; standalone file lives elsewhere.
+    (tmp_path / "configs" / "data").mkdir(parents=True)
+    (tmp_path / "configs" / "data" / "alpha.yaml").write_text("name: alpha\nuri: /data/alpha\n")
+    (tmp_path / "configs" / "data" / "beta.yaml").write_text("name: beta\nuri: /data/beta\n")
+
+    study = tmp_path / "studies" / "exp_a.yaml"
+    study.parent.mkdir(parents=True)
+    study.write_text(
+        "defaults:\n  - _self_\n  - data: alpha\n"
+        "experiment:\n  name: study-a\n"
+        "epochs: 15\n"
+        "lr: 0.1\n"
+        "sweep:\n"
+        "  gate: runtime.config_id\n"
+        "  axes:\n"
+        "    data: [alpha, beta]\n"
+    )
+
+    spec = ComposeSpec(packaged=None, local="configs")
+    hashes = HashRegistry(
+        [FieldHash("config_hash", include=["experiment", "epochs", "lr", "data"])],
+        root_type=FileGroupRoot,
+    )
+    composed = compose_file(study, overrides=["lr=0.5"], compose_spec=spec, cwd=tmp_path)
+
+    # plan_sweep forwards file_path cleanly for group shadow validation
+    plan = plan_sweep(
+        SweepBlock(gate="runtime.config_id", axes={"data": ["alpha", "beta"]}),
+        composed=composed,
+        root_type=FileGroupRoot,
+        compose_spec=spec,
+        file_path=study,
+        overrides=["lr=0.5"],
+        cwd=tmp_path,
+    )
+    assert len(plan) == 2
+
+    prep = prepare_sweep(
+        composed,
+        sweep_dir=tmp_path / "sweeps" / "from_file",
+        root_type=FileGroupRoot,
+        command=TRAIN,
+        hashes=hashes,
+        compose_spec=spec,
+        file_path=study,
+        overrides=["lr=0.5"],
+        context=CONTEXT,
+        cwd=tmp_path,
+    )
+    assert len(prep.children) == 2
+    seen_names: set[str] = set()
+    for child in prep.children:
+        resolved_text = (child.run_dir / "config" / "resolved.yaml").read_text()
+        assert "name: study-a" in resolved_text
+        assert "lr: 0.5" in resolved_text
+        seen_names.add("alpha" if "name: alpha" in resolved_text else "beta")
+    assert seen_names == {"alpha", "beta"}
