@@ -26,6 +26,17 @@ digest source, and by comparison, and by the portable/absolute projection. Forge
 one and everything still works — only the digests are wrong, silently — which is
 why `validate_root_contract` and the `FromHash` binding check them at import.
 
+### A block that is switched off
+
+Markers are fixed per field, so they cannot say "exclude this only while the block
+is off". A [`ToggleBlock`](../how-to/configure.md#blocks-that-switch-off) handles
+that case in validation instead: a disabled block validates to `{enabled: false}`,
+whatever was written inside it, and digests are computed from the validated model.
+So `early_stopping: {enabled: false, patience: 10}` and `{enabled: false,
+patience: 20}` have one identity. Converting an existing block to a toggle changes
+the digests of configurations where it is off — version the affected hash
+declarations when you adopt it.
+
 ## Identity is not the same as digest
 
 A **digest** is a hash: `sha256:1f3a...`. It is what comparison gates on.

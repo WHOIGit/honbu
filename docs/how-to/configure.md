@@ -54,6 +54,42 @@ portable/absolute projection, and comparison. See [Retype paths](paths.md) for
 converting an existing schema, and [Identity](../concepts/identity.md) for why each
 exclusion exists.
 
+## Blocks that switch off
+
+Subclass `ToggleBlock` for a block that can be turned off with one override:
+
+```python
+from honbu import Toggle, ToggleBlock
+
+class EarlyStopping(ToggleBlock):
+    enabled: bool = False
+    monitor: str | None = None
+    patience: int = 10
+
+class CosineScheduler(ToggleBlock):
+    type: Literal["cosine"]
+    warmup_epochs: int = 0
+
+class StepScheduler(ToggleBlock):
+    type: Literal["step"]
+    step_size: int
+
+class Training(StrictModel):
+    early_stopping: EarlyStopping = Field(default_factory=EarlyStopping)
+    scheduler: Toggle[CosineScheduler | StepScheduler]   # variants share `type`
+```
+
+`training.early_stopping.enabled=false` then works on any configuration. While a
+block is off, the settings it declares are discarded — one warning names them — and
+it resolves and hashes as `{enabled: false}`; `composed.yaml` keeps what you wrote.
+A key no variant declares is still refused, so typos surface either way. A field
+needed only when enabled is declared `X | None = None` and checked in an
+`after` validator that runs only when `enabled` is true.
+
+A plain `enabled: bool` field would leak the ignored settings into digests; a
+`Disabled | Enabled` union keeps digests clean but refuses `enabled=false` on an
+enabled configuration. A toggle gives you both.
+
 ## Configuration groups
 
 ```yaml

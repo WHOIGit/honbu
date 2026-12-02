@@ -4,8 +4,8 @@ Honbu does not own your CLI parser. `honbu.flow` is completely CLI-free, while t
 optional layers provide standard command-line behavior:
 
 - **`honbu.cli`** — library-agnostic helpers (`validate_override_tokens`,
-  `split_dash_rule`, `select_config_source`, `exit_on_refusal`, `emit_warnings`,
-  `CONVENTIONAL_FLAGS`), importing no CLI library.
+  `split_dash_rule`, `select_config_source`, `confirm`, `exit_on_refusal`,
+  `emit_warnings`, `CONVENTIONAL_FLAGS`), importing no CLI library.
 - **`honbu.cli.presets`** — opt-in Typer presets (`HYDRA_CONTEXT_SETTINGS`,
   `Annotated` option aliases, customizable option factories, and mountable command
   builders for materialization and comparison).
@@ -24,6 +24,7 @@ optional layers provide standard command-line behavior:
 | `--config-dir DIR` | `ConfigDirsOpt` | yes, repeatable | prepend a configuration directory |
 | `--clobber` | `ClobberOpt` | no | permit clearing within the command's declared scope |
 | `--resume` | `ResumeOpt` | no | continue an unfinished run |
+| `-y`, `--yes` | `YesOpt` | no | answer yes to confirmation prompts; required when stdin is not a terminal |
 
 Pass `context_settings=HYDRA_CONTEXT_SETTINGS` on Typer commands so Hydra overrides
 (`key=value`, `+key=value`, `~key`) pass through `ctx.args`, then validate them with
@@ -45,6 +46,17 @@ packaged default counts once. No match refuses with a hint about `key=value` and
 For non-Typer CLIs (Click, `argparse`, or manual argv handling), `split_dash_rule`
 refuses unknown dash-prefixed tokens and partitions trailing dash-free tokens into
 `positionals` and `overrides` (`DashRuleSplit`).
+
+### Confirmation
+
+`confirm(question, yes=...)` asks before something expensive, such as starting a
+sweep. With `yes=True` it returns at once. When stdin is not a terminal and `yes`
+is not set, it refuses telling the user to pass `--yes` — a job script never hangs
+on a prompt. Otherwise it asks `[y/N]`, defaulting to no.
+
+Flags that stop a command at one of its own stages — "show the sweep plan only",
+"prepare but do not run" — are yours to name; Honbu supplies the stages
+([sweeps](../how-to/sweeps.md#plan-confirm-prepare-run)), not the spellings.
 
 ## Override grammar
 

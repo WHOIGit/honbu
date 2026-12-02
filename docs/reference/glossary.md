@@ -86,6 +86,11 @@ things, that is recorded rather than resolved by fiat.
 :   A message to the user about their configuration or invocation. Exits non-zero
     with no traceback, as distinct from a defect, whose traceback survives.
 
+**Toggle block**
+:   A block with `enabled` that can be switched off by one override. While off, the
+    settings it declares are discarded and it validates, resolves and hashes as
+    `{enabled: false}`.
+
 ## Sweeps
 
 **Sweep**
@@ -107,6 +112,14 @@ things, that is recorded rather than resolved by fiat.
 **Child**
 :   One run of a sweep. Its digests equal those of the same configuration invoked by
     hand, which is what makes it comparable to a baseline.
+
+**Active sweep**
+:   A sweep block that is enabled (`sweep.enabled`, default true) and declares axes.
+    Only an active block is a sweep; a disabled one runs once from base values.
+
+**Preview**
+:   Every preparation check, with nothing written. What preparation then writes is
+    exactly what the preview reported.
 
 **Preparation**
 :   Expanding, resolving and checking every child, then writing them all in the

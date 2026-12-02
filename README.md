@@ -8,10 +8,10 @@ It adapts to your project's own inputs, outputs, and CLI while leaving training,
 
 | Layer | Import | Responsibilities |
 | --- | --- | --- |
-| **Core** | `honbu`, `honbu.core` | `StrictModel`, `PortablePath`, `HashedRuntimeConfig`, `OutputBlock`/`OutputLeaf`, field markers, declarative hashes (`FieldHash`, `SourceHash`, `ByteHash`, `FannedHash`), pure templates, atomic writes |
+| **Core** | `honbu`, `honbu.core` | `StrictModel`, `ToggleBlock`, `PortablePath`, `HashedRuntimeConfig`, `OutputBlock`/`OutputLeaf`, field markers, declarative hashes (`FieldHash`, `SourceHash`, `ByteHash`, `FannedHash`), pure templates, atomic writes |
 | **Flow** | `honbu.flow` | `ProjectSpec`, `CommandSpec`, Hydra composition with search-path precedence, fixed-order pure resolution, collision-safe `open_run`, resumable steps, `--fork-from` lineage, single-writer `manifest.json` |
-| **CLI** *(opt-in)* | `honbu.cli`, `honbu.cli.presets` | Library-agnostic helpers (`split_dash_rule`, `validate_override_tokens`, `resolve_positional_config`, `select_config_source`, `exit_on_refusal`) and optional Typer aliases & mountable command builders |
-| **Operations** *(opt-in)* | `honbu.sweeps`, `honbu.compare`, `honbu.materialize` | Prepared grid/covariant sweeps, N-way config & run comparison, compatibility gating, and config-tree materialization & drift checks |
+| **CLI** *(opt-in)* | `honbu.cli`, `honbu.cli.presets` | Library-agnostic helpers (`split_dash_rule`, `validate_override_tokens`, `resolve_positional_config`, `select_config_source`, `confirm`, `exit_on_refusal`) and optional Typer aliases & mountable command builders |
+| **Operations** *(opt-in)* | `honbu.sweeps`, `honbu.compare`, `honbu.materialize` | Prepared grid/covariant sweeps (preview, prepare, sequential subprocess execution, resume), N-way config & run comparison, compatibility gating, and config-tree materialization & drift checks |
 
 You keep the main loop — there is no `Trainer` base class, no mandatory CLI dispatcher, and no hidden multirun mode. Dependency direction between layers is strictly one-way and enforced by tests.
 

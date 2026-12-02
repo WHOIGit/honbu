@@ -42,6 +42,7 @@ class RootConfig(StrictModel):
 
 ```yaml
 sweep:
+  enabled: true            # default; false runs the base values once
   gate: runtime.config_id
   axes:
     training.epochs: [10, 20]
@@ -49,6 +50,8 @@ sweep:
     resolution:
       - {training.image_size: 320, training.batch: 16}
       - {training.image_size: 640, training.batch: 8}
+  execution:
+    on_error: continue     # default stop
 ```
 
 Every axis contributes exactly **one dimension**, whatever its kind, so that is
@@ -58,6 +61,20 @@ Every axis contributes exactly **one dimension**, whatever its kind, so that is
 :   A configuration path to the values it takes (at least one value; empty lists are
     refused). A path naming a block-typed field with a list of names is a *group*
     axis and selects whole files during composition.
+
+    By default the group is assumed to live in a directory matching the path
+    (`model.head` → group `model/head`). When it doesn't — a group whose files
+    carry `# @package model.image_input.backbone`, or a defaults-list mount — declare
+    the override key on the compose spec:
+
+    ```python
+    ComposeSpec(packaged="yourproject.config_defaults",
+                group_paths={"model.image_input.backbone": "backbone"})
+    ```
+
+    Then `model.image_input.backbone: [timm/convnext_tiny, torchvision/resnet50]`
+    selects `backbone=<option>` per child, and a caller's own `backbone=…` or
+    `~backbone` override is refused as contesting the axis.
 
 `covariant_axes`
 :   A label to options (at least two non-empty mappings with identical key sets) that
@@ -71,6 +88,25 @@ Axes can also be declared entirely on the command line, with no addition prefix:
 ```bash
 yourproject train sweep.axes.training.epochs=[10,20]
 ```
+
+## Switch a sweep off
+
+A block is a sweep only while it is **active**: `enabled` (default `true`) and at
+least one axis. Set `sweep.enabled=false` to run a sweep file once, from its base
+values, without deleting the block:
+
+```bash
+yourproject train -c lr.sweep.yaml sweep.enabled=false
+```
+
+Honbu warns once, naming each swept path and the base value used. The run's
+`resolved.yaml` carries no sweep block; its `composed.yaml` keeps it. The axes stay
+in the block, so `sweep.enabled=true` turns it back on. A gate alone is never a
+sweep, which is why a project can set a default gate in its base configuration.
+
+An active block reaching an ordinary `resolve` is refused: one command, one target.
+Preparation, preview and inspection pass `allow_sweep_block=True` to resolve the
+base while the block is present; ordinary producing commands should not.
 
 ## Choose the gate
 
@@ -93,7 +129,59 @@ differs exactly when the children differ.
 fresh per invocation, so preparation would put children somewhere new every time and
 the sweep could be neither resumed nor grown.
 
-## Prepare, then execute
+## Plan, confirm, prepare, run
+
+The usual flow has four stages, and a project typically drives all of them from its
+ordinary producing command — `yourproject train` on a configuration with an active
+sweep. Honbu provides the stages; the prompt and the flag spellings are yours.
+
+1. **Plan.** `preview_sweep(...)` takes `prepare_sweep`'s arguments and runs every
+   check preparation runs — axis paths, well-formedness, shadowed groups, contested
+   overrides, the gate, distinct child directories, validator skips — and writes
+   nothing. Each child is reported `new`, `existing` (with its state), `retired`, or
+   `skipped` (with the reason). `render_sweep_plan(preview)` prints it.
+2. **Confirm.** `honbu.cli.confirm("Run 12 children?", yes=args.yes)`, refusing
+   rather than hanging when stdin is not a terminal and `--yes` was not passed.
+3. **Prepare.** `prepare_sweep(...)` writes exactly what the preview reported.
+4. **Run.** `execute_sweep(...)` runs the outstanding children one at a time.
+
+Stopping after stage 1 or 3 is a natural pair of project flags (for example
+`--plan` and `--init`). Running the same command again later resumes from the
+prepared directories.
+
+```python
+from honbu.cli import confirm
+from honbu.sweeps import (
+    execute_sweep, prepare_sweep, preview_sweep, render_sweep_plan, subprocess_runner,
+)
+
+preview = preview_sweep(composed, sweep_target=SWEEP_TARGET, project=PROJECT,
+                        command=TRAIN, overrides=overrides)
+print(render_sweep_plan(preview))
+if plan_only or not confirm(f"Prepare {len(preview.children)} children?", yes=yes):
+    return
+preparation = prepare_sweep(composed, sweep_target=SWEEP_TARGET, project=PROJECT,
+                            command=TRAIN, overrides=overrides,
+                            argv_prefix=["yourproject", "train"])
+if init_only:
+    return
+execute_sweep(preparation.sweep_dir, subprocess_runner(["yourproject", "train"]))
+```
+
+`subprocess_runner` runs each child as a fresh process
+(`yourproject train --resolved <child> --resume`), so memory a child holds — a GPU's,
+a worker pool's — is released before the next starts. A non-zero exit raises, so
+the sweep's `on_error` applies; an interrupt terminates the child and propagates.
+
+With `argv_prefix`, preparation also writes `commands.txt` in the sweep directory:
+one shell-quoted resume command per child not yet complete. Run them by hand, or
+hand the file to a scheduler array. Every line is a resume, so a stale file is still
+safe; preparing again rewrites it.
+
+`is_sweep_dir(path)` tells a sweep directory from a run directory, so
+`--resolved <dir>` can continue a sweep as naturally as it replays a run.
+
+## Prepare, then execute (lower level)
 
 Pass `project=PROJECT` (or `compose_spec=CONFIG` plus `root_type` and `hashes`) so
 group axes compose automatically with your non-sweep overrides and `extra_dirs`
@@ -120,7 +208,8 @@ preparation = prepare_sweep(
 result = execute_sweep(
     preparation.sweep_dir,
     lambda child: run_train_cli(child_argv(child)),
-    on_error="continue",   # default "stop"; always propagates KeyboardInterrupt
+    # on_error omitted: the block's sweep.execution.on_error applies;
+    # an explicit "stop" / "continue" wins. KeyboardInterrupt always propagates.
 )
 ```
 
@@ -130,7 +219,7 @@ cross-field `@model_validator` rules (recording them in `preparation.skipped` an
 checks the gate across all valid children, and only then writes each child's run
 directory in the `initialized` state.
 
-Execution then runs every outstanding child (or a validated subset via `only=`, which
+Execution then runs every outstanding child one at a time (or a validated subset via `only=`, which
 accepts child indices or gate values). `child_argv(child)` builds the uniform
 invocation for every child — `["--resolved", "<child>", "--resume"]` by default, with
 customizable `resolved_flag` and `resume_flag` if your CLI spells them differently.
