@@ -409,3 +409,34 @@ def test_reconcile_scoped_field_hash_and_incompatible_schema_unreconcilable(tmp_
     )
     assert compat.unreconcilable_gates == ("lr_hash",)
     assert compat.warnings
+
+
+def test_compare_sweep_without_refresh_writes_nothing(tmp_path):
+    composed = {
+        "experiment": {"name": "reef"},
+        "epochs": 10,
+        "lr": 0.1,
+        "sweep": {"gate": "runtime.config_id", "axes": {"epochs": [10, 20]}},
+    }
+    sweep_dir = tmp_path / "sweeps" / "ro"
+    prep = prepare_sweep(
+        composed, sweep_dir=sweep_dir, command=TRAIN, project=PROJECT, context=CONTEXT, cwd=tmp_path
+    )
+    for child, score in zip(prep.children, (0.75, 0.91)):
+        m = Manifest.load(child.run_dir)
+        m.record_lifecycle_event("started")
+        m.record_best(metrics={"f1": score})
+        m.record_outcome()
+    progress = sweep_dir / "manifest.json"
+    assert not progress.exists()
+    snapshot = {p: p.read_bytes() for p in sorted(sweep_dir.rglob("*")) if p.is_file()}
+
+    rollup = compare_sweep(
+        sweep_dir, objective=Objective("f1", direction="maximize"), project=PROJECT, refresh=False
+    )
+    assert [r.metric_value for r in rollup.ranked] == [0.91, 0.75]
+    assert not progress.exists()
+    assert {p: p.read_bytes() for p in sorted(sweep_dir.rglob("*")) if p.is_file()} == snapshot
+
+    compare_sweep(sweep_dir, objective=Objective("f1", direction="maximize"), project=PROJECT)
+    assert progress.exists()

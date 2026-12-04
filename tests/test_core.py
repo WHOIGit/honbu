@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import Field, StringConstraints, ValidationError
+from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from honbu import (
+    CONTENT_DIGEST,
     DEFER,
     ByteHash,
     CanonicalizationError,
     DeclarationError,
     Deferred,
+    DisabledToggle,
     FannedHash,
     FieldHash,
     FromHash,
@@ -32,6 +34,8 @@ from honbu import (
     SourceHash,
     StrictModel,
     TemplateError,
+    Toggle,
+    ToggleBlock,
     backend_kwargs,
     project_fields,
     unmarked_path_fields,
@@ -47,6 +51,7 @@ from honbu.core import (
     atomic_write_text,
     canonical_bytes,
     check_field_path,
+    collect_toggle_warnings,
     excluded_source_paths,
     hash_source,
     marked_field_paths,
@@ -1330,3 +1335,216 @@ def test_project_model_rejects_unknown_or_invalid_include_and_exclude_paths():
         project_model(root, exclude=("training.nope",))
     with pytest.raises(DeclarationError, match="invalid path"):
         project_model(root, include=("",))
+
+
+# --------------------------------------------------------------------------- #
+# toggle blocks
+# --------------------------------------------------------------------------- #
+
+class EarlyStop(ToggleBlock):
+    enabled: bool = False
+    monitor: str | None = None
+    patience: int = 10
+    dropout: float | None = None
+
+
+class Adapter(ToggleBlock):
+    """Default-on, with a field required only while enabled."""
+
+    out_dim: int | None = None
+
+    @model_validator(mode="after")
+    def _need_out_dim(self):
+        if self.enabled and self.out_dim is None:
+            raise ValueError("out_dim is required when the adapter is enabled")
+        return self
+
+
+class Cosine(ToggleBlock):
+    type: Literal["cosine"] = "cosine"
+    warmup: int = 0
+    dropout: float | None = None
+
+
+class StepLR(ToggleBlock):
+    type: Literal["step"] = "step"
+    step_size: int = 10
+
+
+class ToggleRoot(StrictModel):
+    early_stop: EarlyStop = Field(default_factory=EarlyStop)
+    adapter: Adapter = Field(default_factory=lambda: Adapter(enabled=False))
+    scheduler: Toggle[Cosine | StepLR] = Field(default_factory=DisabledToggle)
+
+
+def test_an_enabled_block_switches_off_by_a_single_override():
+    root = ToggleRoot.model_validate(
+        {"early_stop": {"enabled": False, "monitor": "val/loss", "patience": 3}}
+    )
+    assert root.early_stop.enabled is False
+    assert root.model_dump(mode="json")["early_stop"] == {"enabled": False}
+
+
+def test_a_disabled_block_dumps_only_its_switch_whatever_its_defaults():
+    assert EarlyStop().model_dump() == {"enabled": False}
+    assert ToggleRoot().model_dump(mode="json") == {
+        "early_stop": {"enabled": False},
+        "adapter": {"enabled": False},
+        "scheduler": {"enabled": False},
+    }
+
+
+def test_a_typo_in_a_disabled_block_is_still_refused():
+    with pytest.raises(ValidationError, match="patiense"):
+        ToggleRoot.model_validate({"early_stop": {"enabled": False, "patiense": 3}})
+
+
+def test_a_typo_in_a_disabled_variant_union_is_refused():
+    with pytest.raises(ValidationError, match="bogus"):
+        ToggleRoot.model_validate({"scheduler": {"enabled": False, "bogus": 1}})
+
+
+def test_a_disabled_variant_union_discards_fields_only_one_variant_declares():
+    root = ToggleRoot.model_validate(
+        {"scheduler": {"enabled": False, "type": "step", "step_size": 4}}
+    )
+    assert isinstance(root.scheduler, DisabledToggle)
+    assert root.scheduler.model_dump() == {"enabled": False}
+
+
+def test_an_enabled_variant_union_validates_the_discriminated_variant():
+    root = ToggleRoot.model_validate({"scheduler": {"type": "step", "step_size": 4}})
+    assert isinstance(root.scheduler, StepLR)
+    assert root.scheduler.step_size == 4
+    with pytest.raises(ValidationError, match="warmup"):
+        ToggleRoot.model_validate({"scheduler": {"type": "step", "warmup": 4}})
+
+
+def test_a_required_when_enabled_field_is_not_required_while_disabled():
+    assert ToggleRoot.model_validate({"adapter": {"enabled": False}}).adapter.enabled is False
+    with pytest.raises(ValidationError, match="out_dim is required"):
+        ToggleRoot.model_validate({"adapter": {"enabled": True}})
+    enabled = ToggleRoot.model_validate({"adapter": {"out_dim": 8}})
+    assert enabled.adapter.model_dump() == {"enabled": True, "out_dim": 8}
+
+
+def test_an_enabled_toggle_keeps_caller_dump_exclusions():
+    root = ToggleRoot.model_validate(
+        {"early_stop": {"enabled": True, "patience": 3, "dropout": 0.5}}
+    )
+    dumped = root.early_stop.model_dump(mode="json", exclude={"dropout"}, exclude_none=True)
+    assert dumped == {"enabled": True, "patience": 3}
+
+
+def test_dump_exclusions_reach_through_a_variant_union():
+    root = ToggleRoot.model_validate({"scheduler": {"type": "cosine", "dropout": 0.2}})
+    dumped = root.model_dump(
+        mode="json", exclude={"scheduler": {"dropout"}}, exclude_none=True
+    )
+    assert dumped["scheduler"] == {"enabled": True, "type": "cosine", "warmup": 0}
+    nones = ToggleRoot.model_validate({"scheduler": {"type": "cosine"}})
+    assert "dropout" not in nones.model_dump(mode="json", exclude_none=True)["scheduler"]
+
+
+def test_settings_inside_a_disabled_block_never_change_its_dump_or_digest():
+    a = ToggleRoot.model_validate(
+        {
+            "early_stop": {"enabled": False, "patience": 3},
+            "scheduler": {"enabled": False, "type": "cosine", "warmup": 2},
+        }
+    )
+    b = ToggleRoot.model_validate(
+        {
+            "early_stop": {"enabled": False, "patience": 30, "monitor": "x"},
+            "scheduler": {"enabled": False, "type": "step", "step_size": 9},
+        }
+    )
+    assert a.model_dump(mode="json") == b.model_dump(mode="json")
+    registry = HashRegistry([FieldHash(name="h", include=["early_stop", "scheduler"])])
+    digest = lambda root: registry.compute({"config": root}).entries["h"].value  # noqa: E731
+    assert digest(a) == digest(b) == digest(ToggleRoot())
+
+
+def test_settings_inside_an_enabled_block_reach_the_digest():
+    registry = HashRegistry([FieldHash(name="h", include=["early_stop"])])
+    digest = lambda patience: registry.compute(  # noqa: E731
+        {"config": ToggleRoot.model_validate({"early_stop": {"enabled": True, "patience": patience}})}
+    ).entries["h"].value
+    assert digest(3) != digest(30)
+
+
+def test_discarded_keys_are_collected_as_one_warning_per_block():
+    root = ToggleRoot.model_validate(
+        {
+            "early_stop": {"enabled": False, "patience": 3, "monitor": "val/loss"},
+            "scheduler": {"enabled": False, "type": "step"},
+        }
+    )
+    assert collect_toggle_warnings(root) == (
+        "early_stop is disabled; ignored: monitor, patience",
+        "scheduler is disabled; ignored: type",
+    )
+    assert collect_toggle_warnings(ToggleRoot()) == ()
+
+
+def test_toggle_requires_toggle_block_variants():
+    with pytest.raises(TypeError, match="ToggleBlock"):
+        Toggle[Cosine | Root]  # noqa: B018
+
+
+# --------------------------------------------------------------------------- #
+# content-digest references
+# --------------------------------------------------------------------------- #
+
+class Weights(StrictModel):
+    uri: Annotated[str | None, CONTENT_DIGEST] = None
+
+
+class WeightsRoot(StrictModel):
+    weights: Weights = Field(default_factory=Weights)
+    heads: dict[str, Weights] = Field(default_factory=dict)
+
+
+def _weights_digest(uri, heads=None):
+    root = WeightsRoot.model_validate({"weights": {"uri": uri}, "heads": heads or {}})
+    registry = HashRegistry([FieldHash(name="h", include=["weights", "heads"])])
+    entry = registry.compute({"config": root}).entries["h"]
+    return entry.value, entry.source
+
+
+def test_a_local_file_reference_hashes_by_content_not_location(tmp_path):
+    a = tmp_path / "a" / "best.ckpt"
+    b = tmp_path / "elsewhere" / "copy.ckpt"
+    for path in (a, b):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"same weights")
+    digest_a, source = _weights_digest(str(a))
+    assert source["weights"]["uri"].startswith("sha256:")
+    assert digest_a == _weights_digest(str(b))[0]
+    b.write_bytes(b"different weights")
+    assert digest_a != _weights_digest(str(b))[0]
+
+
+def test_a_relative_reference_resolves_against_the_working_directory(tmp_path, monkeypatch):
+    (tmp_path / "w.ckpt").write_bytes(b"w")
+    monkeypatch.chdir(tmp_path)
+    assert _weights_digest("w.ckpt")[0] == _weights_digest(str(tmp_path / "w.ckpt"))[0]
+
+
+def test_non_file_references_hash_verbatim(tmp_path):
+    for value in ("hf://org/model", "s3://bucket/w.ckpt", str(tmp_path / "missing.ckpt")):
+        assert _weights_digest(value)[1]["weights"]["uri"] == value
+
+
+def test_marked_references_inside_containers_are_digested(tmp_path):
+    ckpt = tmp_path / "h.ckpt"
+    ckpt.write_bytes(b"head")
+    source = _weights_digest(None, heads={"x": {"uri": str(ckpt)}})[1]
+    assert source["heads"]["x"]["uri"].startswith("sha256:")
+
+
+def test_the_configuration_keeps_the_path(tmp_path):
+    ckpt = tmp_path / "w.ckpt"
+    ckpt.write_bytes(b"w")
+    root = WeightsRoot.model_validate({"weights": {"uri": str(ckpt)}})
+    assert root.model_dump()["weights"]["uri"] == str(ckpt)

@@ -26,6 +26,18 @@ digest source, and by comparison, and by the portable/absolute projection. Forge
 one and everything still works — only the digests are wrong, silently — which is
 why `validate_root_contract` and the `FromHash` binding check them at import.
 
+### A file referenced by path
+
+A path says where a file is, not what it is. Mark a field that references model
+weights or another input file `CONTENT_DIGEST`
+(`uri: Annotated[str | None, CONTENT_DIGEST]`): when its value names an existing
+local file, every digest source carries that file's SHA-256 in place of the
+path. The same checkpoint copied to another machine keeps its identity, a
+different file at the same path does not, and a sweep axis that only moves a
+file between paths produces identical children — which the gate refuses. A
+remote URI or a hub asset name is hashed verbatim; the configuration itself
+keeps the path.
+
 ### A block that is switched off
 
 Markers are fixed per field, so they cannot say "exclude this only while the block

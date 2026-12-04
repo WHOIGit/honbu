@@ -99,8 +99,10 @@ values, without deleting the block:
 yourproject train -c lr.sweep.yaml sweep.enabled=false
 ```
 
-Honbu warns once, naming each swept path and the base value used. The run's
-`resolved.yaml` carries no sweep block; its `composed.yaml` keeps it. The axes stay
+Honbu warns once, naming each swept path and the base value used. The disabled
+block is dropped before validation, so the run's `resolved.yaml` carries no sweep
+(only the project's empty default block, exactly as a prepared child does); its
+`composed.yaml` keeps what you wrote. The axes stay
 in the block, so `sweep.enabled=true` turns it back on. A gate alone is never a
 sweep, which is why a project can set a default gate in its base configuration.
 
@@ -181,6 +183,15 @@ safe; preparing again rewrites it.
 `is_sweep_dir(path)` tells a sweep directory from a run directory, so
 `--resolved <dir>` can continue a sweep as naturally as it replays a run.
 
+Each prepared child records `sweep_id` **and** `sweep_hash` in its own
+`config/sweep.json` (and in its `sweep:member` manifest event), so a child running in
+its own process can stamp full sweep provenance on what it writes without reading the
+parent sweep's index — which may have grown since the child was prepared.
+
+The execution policy is recorded in `config/index.json` from the *validated* block,
+so a project that subclasses `SweepExecution` to default `on_error` to `continue`
+gets that default when `execute_sweep` is called without `on_error`.
+
 ## Prepare, then execute (lower level)
 
 Pass `project=PROJECT` (or `compose_spec=CONFIG` plus `root_type` and `hashes`) so
@@ -239,6 +250,7 @@ deleted — the child is retained, marked outside the current definition (`retir
 ## Aggregating results
 
 Use `honbu.compare.compare_sweep` to gate child compatibility and rank children over
-their recorded `best.metrics`, or read each child's manifest directly if your project
+their recorded `best.metrics` (pass `refresh=False` from read-only inspection
+commands: it scans the children without rewriting the sweep's `manifest.json`), or read each child's manifest directly if your project
 computes a custom multi-epoch summary. See [Compare configurations and runs](compare.md)
 and [Record an objective](objective.md).

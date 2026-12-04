@@ -405,3 +405,162 @@ def test_deleted_retired_child_tracked_separately_from_active_missing(tmp_path):
     assert status.missing == ()
     assert len(status.retired_missing) == 1
     assert "missing" not in status.summary()
+
+
+# --- execution policy declared with the sweep --------------------------------
+
+
+def _failing_on(index_to_fail: int, ran: list[int]):
+    def run(child):
+        ran.append(child.index)
+        if child.index == index_to_fail:
+            raise RuntimeError("boom")
+        finish(child.run_dir)
+
+    return run
+
+
+def test_the_declared_policy_applies_when_on_error_is_omitted(tmp_path):
+    prepare(
+        swept(tmp_path, {"epochs": [10, 20, 30]}, execution={"on_error": "continue"}),
+        tmp_path,
+    )
+    ran: list[int] = []
+    result = execute_sweep(sweep_dir_of(tmp_path), _failing_on(0, ran))
+    assert ran == [0, 1, 2]
+    assert [f.index for f in result.failed] == [0]
+
+
+def test_an_explicit_on_error_wins_over_the_declared_one(tmp_path):
+    prepare(
+        swept(tmp_path, {"epochs": [10, 20, 30]}, execution={"on_error": "continue"}),
+        tmp_path,
+    )
+    ran: list[int] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        execute_sweep(sweep_dir_of(tmp_path), _failing_on(0, ran), on_error="stop")
+    assert ran == [0]
+
+
+def test_the_default_policy_is_stop(tmp_path):
+    from honbu.sweeps import recorded_error_policy
+
+    prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    assert recorded_error_policy(sweep_dir_of(tmp_path)) == "stop"
+
+
+def test_a_project_default_is_recorded_from_the_validated_block(tmp_path):
+    from typing import Annotated, Literal
+
+    from pydantic import Field
+
+    from honbu import DIRECTIVE
+    from honbu.sweeps import (
+        SweepBlock,
+        SweepExecution,
+        prepare_sweep,
+        recorded_error_policy,
+    )
+    from tests.test_prepare import CONTEXT, HASHES, TRAIN, Root
+
+    class LongExecution(SweepExecution):
+        on_error: Literal["stop", "continue"] = "continue"
+
+    class LongBlock(SweepBlock):
+        execution: LongExecution = Field(default_factory=LongExecution)
+
+    class LongRoot(Root):
+        sweep: Annotated[LongBlock, DIRECTIVE] = Field(default_factory=LongBlock)
+
+    prepare_sweep(
+        swept(tmp_path, {"epochs": [10, 20]}),
+        root_type=LongRoot,
+        command=TRAIN,
+        hashes=HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        sweep_dir=sweep_dir_of(tmp_path),
+    )
+    assert recorded_error_policy(sweep_dir_of(tmp_path)) == "continue"
+
+
+# --- running children in their own processes ---------------------------------
+
+
+def _script(tmp_path, body: str) -> list[str]:
+    import sys
+
+    script = tmp_path / "child.py"
+    script.write_text(body)
+    return [sys.executable, str(script)]
+
+
+def test_a_failing_child_process_is_recorded_under_continue(tmp_path):
+    from honbu.sweeps import ChildFailed, subprocess_runner
+
+    result = prepare(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path)
+    log = tmp_path / "log.txt"
+    prefix = _script(
+        tmp_path,
+        "import os, sys\n"
+        "run_dir = sys.argv[sys.argv.index('--resolved') + 1]\n"
+        "assert sys.argv[-1] == '--resume'\n"
+        f"open({str(log)!r}, 'a').write(f'{{os.getpid()}} {{run_dir}}\\n')\n"
+        f"sys.exit(3 if run_dir == {str(result.children[1].run_dir)!r} else 0)\n",
+    )
+    outcome = execute_sweep(
+        sweep_dir_of(tmp_path), subprocess_runner(prefix), on_error="continue"
+    )
+    entries = [line.split(" ", 1) for line in log.read_text().splitlines()]
+    assert [Path(d) for _, d in entries] == [c.run_dir for c in result.children]
+    assert len({pid for pid, _ in entries}) == 3  # a fresh process per child
+    assert [f.index for f in outcome.failed] == [1]
+    error = outcome.failed[0].error
+    assert isinstance(error, ChildFailed) and error.returncode == 3
+
+
+def test_a_failing_child_process_stops_the_sweep_under_stop(tmp_path):
+    from honbu.sweeps import ChildFailed, subprocess_runner
+
+    prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    prefix = _script(tmp_path, "import sys\nsys.exit(1)\n")
+    with pytest.raises(ChildFailed):
+        execute_sweep(sweep_dir_of(tmp_path), subprocess_runner(prefix), on_error="stop")
+
+
+def test_an_interrupt_terminates_the_child_and_propagates(tmp_path):
+    import os
+    import signal
+
+    from honbu.sweeps import subprocess_runner
+
+    prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    pidfile = tmp_path / "pid"
+    prefix = _script(
+        tmp_path,
+        "import os, time\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+    )
+
+    def interrupt_once_started(signum, frame):
+        if not pidfile.exists():
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            return
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, interrupt_once_started)
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            execute_sweep(
+                sweep_dir_of(tmp_path),
+                subprocess_runner(prefix, terminate_timeout=5),
+                on_error="continue",
+            )
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    pid = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

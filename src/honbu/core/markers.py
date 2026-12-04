@@ -66,6 +66,22 @@ class DirectiveMarker:
     """
 
 
+class ContentDigestMarker:
+    """A reference to a file whose *bytes*, not its location, are the identity.
+
+    For a field naming model weights or another input artifact: when the value
+    names an existing local file, every digest source carries the file's SHA-256
+    in place of the path string, so the same checkpoint at two locations (another
+    checkout, another machine, a copied run) yields one digest, and two different
+    files at the same path never share one. A value that is not a local file — a
+    remote URI, a hub asset name, an unfilled reference — is hashed verbatim.
+
+    The configuration itself keeps the path; only digest sources substitute it.
+    Reading the file is deterministic, so digests that carry the marker stay
+    computable during resolution.
+    """
+
+
 class ResolvedOnlyMarker:
     """May be absent from authored configuration; the resolver populates it."""
 
@@ -123,6 +139,7 @@ PORTABLE_PATH = PathMarker()
 DERIVED = DerivedMarker()
 DIRECTIVE = DirectiveMarker()
 RESOLVED_ONLY = ResolvedOnlyMarker()
+CONTENT_DIGEST = ContentDigestMarker()
 TEMPLATED = TemplatedMarker()
 IDENTITY = IdentityMarker()
 
@@ -344,7 +361,21 @@ def check_field_path(
 
         elem_models, kind = container_element_models(info.annotation)
         if not elem_models:
-            current = traversable_submodel(info.annotation)
+            direct = _direct_models(info.annotation)
+            if len(direct) == 1:
+                current = direct[0]
+                index += 1
+                continue
+            if len(direct) > 1 and traverse_containers:
+                child_data = node if (data is not None and isinstance(node, Mapping)) else None
+                return _check_union_arms(
+                    dotted,
+                    direct,
+                    ".".join(segments[index + 1 :]),
+                    child_data,
+                    mismatch=(segment, f"{segment!r} does not match any of"),
+                )
+            current = None
             index += 1
             continue
 
@@ -368,50 +399,55 @@ def check_field_path(
             index += 1
             continue
 
-        remaining = ".".join(segments[index + 1 :])
         child_data = node if (data is not None and isinstance(node, Mapping)) else None
-        matching_arms = tuple(
-            arm for arm in elem_models if _arm_matches_data(arm, child_data)
-        )
-        if not matching_arms:
-            arm_names = ", ".join(arm.__name__ for arm in elem_models)
-            return PathProblem(
-                dotted,
-                entry,
-                "unknown_field",
-                f"{dotted!r}: entry {entry!r} of {segment!r} does not match any of {arm_names}",
-            )
-
-        problems: list[PathProblem] = []
-        for arm in matching_arms:
-            sub_problem = check_field_path(
-                arm, remaining, data=child_data, traverse_containers=True
-            )
-            if sub_problem is None:
-                return None
-            problems.append(sub_problem)
-
-        if len(matching_arms) == 1:
-            sub = problems[0]
-            suffix = sub.message.removeprefix(f"{remaining!r}: ")
-            return PathProblem(dotted, sub.segment, sub.kind, f"{dotted!r}: {suffix}")
-
-        specific = next((p for p in problems if p.kind != "unknown_field"), None)
-        if specific is not None:
-            suffix = specific.message.removeprefix(f"{remaining!r}: ")
-            return PathProblem(
-                dotted, specific.segment, specific.kind, f"{dotted!r}: {suffix}"
-            )
-        first = problems[0]
-        arm_names = ", ".join(arm.__name__ for arm in matching_arms)
-        return PathProblem(
+        return _check_union_arms(
             dotted,
-            first.segment,
-            "unknown_field",
-            f"{dotted!r}: none of {arm_names} has field {first.segment!r}",
+            elem_models,
+            ".".join(segments[index + 1 :]),
+            child_data,
+            mismatch=(entry, f"entry {entry!r} of {segment!r} does not match any of"),
         )
 
     return None
+
+
+def _check_union_arms(
+    dotted: str,
+    arms: Sequence[type[BaseModel]],
+    remaining: str,
+    child_data: Any,
+    *,
+    mismatch: tuple[str, str],
+) -> PathProblem | None:
+    """Check ``remaining`` against every union arm ``child_data`` could be.
+
+    A path through a union (a container of mixed entries, or a ``Toggle[A | B]``)
+    is valid when *some* arm whose ``Literal`` discriminators agree with the data
+    declares it. The most specific problem is reported otherwise.
+    """
+    matching = tuple(arm for arm in arms if _arm_matches_data(arm, child_data))
+    if not matching:
+        names = ", ".join(arm.__name__ for arm in arms)
+        segment, lead = mismatch
+        return PathProblem(dotted, segment, "unknown_field", f"{dotted!r}: {lead} {names}")
+    problems: list[PathProblem] = []
+    for arm in matching:
+        problem = check_field_path(arm, remaining, data=child_data, traverse_containers=True)
+        if problem is None:
+            return None
+        problems.append(problem)
+    chosen = problems[0] if len(matching) == 1 else next(
+        (p for p in problems if p.kind != "unknown_field"), None
+    )
+    if chosen is not None:
+        suffix = chosen.message.removeprefix(f"{remaining!r}: ")
+        return PathProblem(dotted, chosen.segment, chosen.kind, f"{dotted!r}: {suffix}")
+    names = ", ".join(arm.__name__ for arm in matching)
+    first = problems[0]
+    return PathProblem(
+        dotted, first.segment, "unknown_field",
+        f"{dotted!r}: none of {names} has field {first.segment!r}",
+    )
 
 
 def _check_entry(

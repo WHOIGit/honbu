@@ -86,6 +86,11 @@ things, that is recorded rather than resolved by fiat.
 :   A message to the user about their configuration or invocation. Exits non-zero
     with no traceback, as distinct from a defect, whose traceback survives.
 
+**Content-digest reference**
+:   A field marked `CONTENT_DIGEST`: when it names a local file, digests carry
+    the file's SHA-256 instead of the path, so identity follows content, not
+    location.
+
 **Toggle block**
 :   A block with `enabled` that can be switched off by one override. While off, the
     settings it declares are discarded and it validates, resolves and hashes as
@@ -101,6 +106,11 @@ things, that is recorded rather than resolved by fiat.
 :   One dimension of the expansion. A *path* axis assigns a configuration path; a
     *group* axis selects whole option files; a *covariant* axis assigns several paths
     at once. Every axis contributes exactly one dimension.
+
+**Group override key**
+:   The Hydra key that selects the group filling a configuration path. The path with
+    dots as slashes unless declared in `ComposeSpec.group_paths` (for example
+    `model.image_input.backbone` → `backbone`).
 
 **Covariance**
 :   Parameters that must move together. A diagonal, not a grid.
@@ -124,6 +134,10 @@ things, that is recorded rather than resolved by fiat.
 **Preparation**
 :   Expanding, resolving and checking every child, then writing them all in the
     `initialized` state — before any work runs.
+
+**Commands list**
+:   `commands.txt` in a prepared sweep directory: one shell-quoted resume command per
+    child not yet complete, rewritten by every preparation.
 
 **Sweep identity**
 :   Derived from the sweep's *directory*, never from its definition, so that adding an

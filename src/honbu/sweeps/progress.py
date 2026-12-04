@@ -17,15 +17,21 @@ deliberately one:
 
 from __future__ import annotations
 
+import os
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Protocol
+
+import yaml
 
 from honbu.core.io import atomic_write_json, read_json
 from honbu.core.targets import MANIFEST_NAME, RESUMABLE_STATES
 from honbu.errors import RefusalError
+from honbu.flow.run import COMPOSED_NAME, CONFIG_DIRNAME
+from honbu.sweeps.definitions import SWEEP_BLOCK, ErrorPolicy
 from honbu.sweeps.prepare import read_sweep_index
 
 #: The sweep's progress cache, beside its ``config/`` rather than inside it.
@@ -33,8 +39,6 @@ SWEEP_MANIFEST_NAME = "manifest.json"
 
 #: What a child's state is when its run directory is not there.
 MISSING = "missing"
-
-ErrorPolicy = Literal["stop", "continue"]
 
 
 def _now() -> str:
@@ -209,14 +213,104 @@ def refresh_sweep(sweep_dir: Path) -> SweepStatus:
 RunChild = Callable[[ChildStatus], Any]
 
 
+class _HasRunDir(Protocol):
+    run_dir: Path
+
+
 def child_argv(
-    child: ChildStatus,
+    child: _HasRunDir,
     *,
     resolved_flag: str = "--resolved",
     resume_flag: str = "--resume",
 ) -> list[str]:
     """Uniform resume invocation for one child, with parameterized flag spellings."""
     return [resolved_flag, str(child.run_dir), resume_flag]
+
+
+class ChildFailed(RuntimeError):
+    """A child process exited non-zero. Raised so the sweep's ``on_error`` applies."""
+
+    def __init__(self, child: _HasRunDir, returncode: int) -> None:
+        self.child = child
+        self.returncode = returncode
+        super().__init__(f"child {child.run_dir} exited with status {returncode}")
+
+
+def subprocess_runner(
+    argv_prefix: Sequence[str],
+    *,
+    resolved_flag: str = "--resolved",
+    resume_flag: str = "--resume",
+    env: Mapping[str, str] | None = None,
+    cwd: Path | str | None = None,
+    terminate_timeout: float = 10.0,
+) -> RunChild:
+    """A :data:`RunChild` running each child as a fresh process.
+
+    Runs ``argv_prefix + child_argv(child)`` with inherited standard output and
+    error. One process per child isolates whatever a child leaves behind — GPU
+    memory, worker processes — from its siblings. A non-zero exit raises
+    :class:`ChildFailed`, so the sweep's error policy applies. An interrupt
+    terminates the child (killing it after ``terminate_timeout`` seconds) and
+    propagates.
+    """
+    prefix = list(argv_prefix)
+    merged_env = {**os.environ, **env} if env is not None else None
+
+    def run(child: ChildStatus) -> int:
+        argv = [
+            *prefix,
+            *child_argv(child, resolved_flag=resolved_flag, resume_flag=resume_flag),
+        ]
+        process = subprocess.Popen(argv, env=merged_env, cwd=cwd)
+        try:
+            returncode = process.wait()
+        except BaseException:
+            _stop(process, terminate_timeout)
+            raise
+        if returncode != 0:
+            raise ChildFailed(child, returncode)
+        return returncode
+
+    return run
+
+
+def _stop(process: subprocess.Popen[Any], timeout: float) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def recorded_error_policy(sweep_dir: Path) -> ErrorPolicy:
+    """The ``on_error`` policy a prepared sweep was declared with.
+
+    Read from the index (written from the validated block, so a project's
+    subclassed default counts), falling back to the persisted composed block, then
+    to ``"stop"``.
+    """
+    index = read_sweep_index(Path(sweep_dir))
+    execution = index.get("execution")
+    policy: Any = execution.get("on_error") if isinstance(execution, Mapping) else None
+    if policy is None:
+        composed_path = Path(sweep_dir) / CONFIG_DIRNAME / COMPOSED_NAME
+        if composed_path.is_file():
+            composed = yaml.safe_load(composed_path.read_text()) or {}
+            block = composed.get(SWEEP_BLOCK) if isinstance(composed, Mapping) else None
+            block_exec = block.get("execution") if isinstance(block, Mapping) else None
+            if isinstance(block_exec, Mapping):
+                policy = block_exec.get("on_error")
+    if policy is None:
+        return "stop"
+    if policy not in ("stop", "continue"):
+        raise RefusalError(
+            f"{sweep_dir}: recorded on_error must be 'stop' or 'continue', not {policy!r}"
+        )
+    return policy
 
 
 @dataclass(frozen=True)
@@ -287,17 +381,21 @@ def execute_sweep(
     run_child: RunChild,
     *,
     only: Sequence[int | str] | None = None,
-    on_error: ErrorPolicy = "stop",
+    on_error: ErrorPolicy | None = None,
 ) -> ExecutionResult:
     """Run every outstanding child, holding no state of its own.
 
-    ``on_error`` defaults to ``"stop"`` (propagating the first child exception);
-    pass ``on_error="continue"`` to record per-child exceptions in
-    ``ExecutionResult.failed`` and continue running remaining siblings while
-    always propagating ``KeyboardInterrupt`` and ``SystemExit``.
+    ``on_error`` omitted uses the policy the sweep was prepared with
+    (``sweep.execution.on_error``, see :func:`recorded_error_policy`); an explicit
+    value wins. ``"stop"`` propagates the first child exception; ``"continue"``
+    records per-child exceptions in ``ExecutionResult.failed`` and runs the
+    remaining siblings, while always propagating ``KeyboardInterrupt`` and
+    ``SystemExit``. Children run one at a time.
 
     ``only`` accepts child indices or gate values and refuses unknown selectors.
     """
+    if on_error is None:
+        on_error = recorded_error_policy(Path(sweep_dir))
     if on_error not in ("stop", "continue"):
         raise RefusalError(f"on_error must be 'stop' or 'continue', not {on_error!r}")
 

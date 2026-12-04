@@ -28,6 +28,7 @@ inspection honest: it gets a Resolution, and no write is in reach.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -37,7 +38,12 @@ from pydantic import BaseModel
 
 from honbu.errors import DeclarationError, RefusalError
 from honbu.flow.commands import CommandSpec
-from honbu.flow.compose import refuse_active_sweep_block
+from honbu.flow.compose import (
+    SWEEP_BLOCK,
+    disabled_sweep_paths,
+    refuse_active_sweep_block,
+    sweep_is_disabled,
+)
 from honbu.flow.project import ProjectSpec
 from honbu.core.blocks import OutputBlock, OutputLeaf, output_block_fields
 from honbu.core.hashes import HashEntry, HashRegistry
@@ -52,6 +58,7 @@ from honbu.core.markers import (
     prune_path,
 )
 from honbu.core.paths import is_absolute_uri, is_cwd_relative, path_length_refusal
+from honbu.core.toggle import ToggleBlock, collect_toggle_warnings
 from honbu.core.templates import (
     TemplateContext,
     TemplateRegistry,
@@ -264,6 +271,12 @@ def _absolutize_leaf(value: Any, cwd: Path) -> Any:
 def _absolutize_at(node: Any, path: Sequence[str], cwd: Path) -> None:
     if node is None or not path:
         return
+    if isinstance(node, ToggleBlock) and not node.enabled:
+        return
+    # An output block at any depth (a sweep's ``SweepOutputBlock`` under
+    # ``sweep.outputs``) anchors its leaves under its own target, never the cwd.
+    if isinstance(node, OutputBlock):
+        return
     head, *rest = path
     if head == WILDCARD:
         if isinstance(node, Mapping):
@@ -289,7 +302,8 @@ def _absolutize_at(node: Any, path: Sequence[str], cwd: Path) -> None:
 def _phase2_input_paths(config: BaseModel, *, cwd: Path, skip: frozenset[str]) -> None:
     """Absolutize authored input paths, including inside containers.
 
-    Output blocks are skipped here because phases 6 and 7 own their anchoring.
+    Output blocks are skipped here because phases 6 and 7 own their anchoring —
+    top-level ones by name, nested ones (a sweep's outputs) by type during the walk.
     """
     for path in marked_field_paths(type(config), PathMarker):
         dotted = ".".join(path)
@@ -349,8 +363,21 @@ def _phase5_templated(
     for path in marked_field_paths(root_type, TemplatedMarker):
         if WILDCARD in path:
             continue  # a templated field inside a container is the project's to fill
+        current: Any = config
+        missing = False
+        for segment in path:
+            if (
+                current is None
+                or (isinstance(current, ToggleBlock) and not current.enabled)
+                or not hasattr(current, segment)
+            ):
+                missing = True
+                break
+            current = getattr(current, segment)
+        if missing:
+            continue
         dotted = ".".join(path)
-        value = _get(config, dotted)
+        value = current
         if not isinstance(value, str) or "{" not in value:
             continue
         rendered = render_template(
@@ -706,6 +733,27 @@ def _absolute_view(portable: BaseModel, command: CommandSpec, *, root: Path) -> 
 # --------------------------------------------------------------------------- #
 
 
+def _disabled_sweep_warning(config: BaseModel, paths: Sequence[str]) -> str:
+    """One warning naming each path a disabled sweep would vary and its base value."""
+    dumped: Any = config.model_dump(mode="json")
+    shown: list[str] = []
+    for path in paths:
+        node: Any = dumped
+        for segment in path.split("."):
+            if isinstance(node, Mapping) and segment in node:
+                node = node[segment]
+            elif isinstance(node, list) and segment.lstrip("-").isdigit() and -len(node) <= int(segment) < len(node):
+                node = node[int(segment)]
+            else:
+                node = "<unset>"
+                break
+        text = json.dumps(node, sort_keys=True, default=str) if not isinstance(node, str) else node
+        if len(text) > 60:
+            text = text[:57] + "..."
+        shown.append(f"{path}={text}")
+    return f"{SWEEP_BLOCK} is disabled; running base values: {', '.join(shown)}"
+
+
 def resolve(
     composed: Mapping[str, Any],
     *,
@@ -732,6 +780,15 @@ def resolve(
     ``context`` defaults to :meth:`TemplateContext.now` when omitted.
     ``sweep_id`` assigns ``runtime.sweep_id`` explicitly during phase 4 so sweep
     preparation never has to smuggle a resolved-only field into ``composed``.
+
+    An *active* sweep block is refused: one command has one target. A *disabled*
+    block (``sweep.enabled=false``) is stripped before validation, so the resolved
+    configuration carries no sweep (exactly like a prepared child), and one warning
+    names every path it would have swept with the base value used instead.
+
+    ``allow_sweep_block`` is internal: sweep preparation, preview, and inspection
+    pass it to resolve a base configuration while an active block is still present.
+    It is not for ordinary producing commands, which must refuse instead.
     """
     resolved_root = (
         root_type if root_type is not None else (project.root_type if project else None)
@@ -757,12 +814,19 @@ def resolve(
 
     if not allow_sweep_block:
         refuse_active_sweep_block(composed, invocation=command.invocation)
+    swept_paths: tuple[str, ...] = ()
+    if sweep_is_disabled(composed):
+        swept_paths = disabled_sweep_paths(composed)
+        composed = {k: v for k, v in composed.items() if k != SWEEP_BLOCK}
 
     if not replay:
         _check_no_authored_resolved_only(composed, resolved_root)
 
     # 1 — validate
     config = resolved_root.model_validate(dict(composed))
+    warnings.extend(collect_toggle_warnings(config))
+    if swept_paths:
+        warnings.append(_disabled_sweep_warning(config, swept_paths))
 
     # 2 — input paths. Output blocks are skipped; 6 and 7 own those.
     # Recognition goes through the shared walker rather than a local isinstance test:

@@ -48,6 +48,7 @@ the base type or a subclass. Everything else is yours.
 | `TemplatedIdentity` | a name rendered from other fields | rendered during resolution, excluded from digests |
 | `ResolvedString` / `ResolvedPath` | fields only resolution fills | refused if authored |
 | `DIRECTIVE` | instructions to the framework | kept out of digests; see [sweeps](sweeps.md) |
+| `CONTENT_DIGEST` | a reference to a weights/input file | digests use the local file's SHA-256, not its path |
 
 These are not annotations for the reader. They drive the digest source, the
 portable/absolute projection, and comparison. See [Retype paths](paths.md) for
@@ -59,7 +60,7 @@ exclusion exists.
 Subclass `ToggleBlock` for a block that can be turned off with one override:
 
 ```python
-from honbu import Toggle, ToggleBlock
+from honbu import DisabledToggle, Toggle, ToggleBlock
 
 class EarlyStopping(ToggleBlock):
     enabled: bool = False
@@ -76,7 +77,8 @@ class StepScheduler(ToggleBlock):
 
 class Training(StrictModel):
     early_stopping: EarlyStopping = Field(default_factory=EarlyStopping)
-    scheduler: Toggle[CosineScheduler | StepScheduler]   # variants share `type`
+    # variants share the `type` discriminator; off unless a variant is selected
+    scheduler: Toggle[CosineScheduler | StepScheduler] = Field(default_factory=DisabledToggle)
 ```
 
 `training.early_stopping.enabled=false` then works on any configuration. While a
@@ -89,6 +91,11 @@ needed only when enabled is declared `X | None = None` and checked in an
 A plain `enabled: bool` field would leak the ignored settings into digests; a
 `Disabled | Enabled` union keeps digests clean but refuses `enabled=false` on an
 enabled configuration. A toggle gives you both.
+
+An enabled toggle dumps like any `StrictModel`: caller options such as
+`model_dump(exclude={"dropout"}, exclude_none=True)` still apply, including through a
+`Toggle[...]` union. A sweep axis over a field inside a disabled toggle produces
+identical children, so preparation refuses it as a gate that does not distinguish.
 
 ## Configuration groups
 

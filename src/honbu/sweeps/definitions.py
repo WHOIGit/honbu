@@ -53,6 +53,22 @@ SWEEP_BLOCK = "sweep"
 AxisKind = Literal["path", "group", "covariant"]
 
 
+#: What execution does when one child fails.
+ErrorPolicy = Literal["stop", "continue"]
+
+
+class SweepExecution(StrictModel):
+    """How a prepared sweep's children are executed.
+
+    ``on_error`` is declared with the sweep so a long unattended sweep can say
+    "keep going" once rather than on every invocation. Projects change the default
+    by subclassing this and their sweep block. Children always run one at a time;
+    no concurrency setting exists until parallel execution does.
+    """
+
+    on_error: ErrorPolicy = "stop"
+
+
 class SweepBlock(StrictModel):
     """The sweep declaration.
 
@@ -67,20 +83,34 @@ class SweepBlock(StrictModel):
     reads ``sweep.axes.model.backbone=[a,b]`` as a two-level mapping, while an
     authored file may spell the same axis as the flat dotted key
     ``model.backbone``. :func:`normalize_axes` reconciles the two.
+
+    ``enabled`` switches the sweep off without deleting it. The block mirrors a
+    :class:`~honbu.core.toggle.ToggleBlock`'s "off is inert" rule but deliberately
+    does not inherit its discard: a disabled sweep keeps its axes, so it can be
+    re-enabled by one override and the run it produces can say which base values it
+    used. Nothing in the block reaches a digest either way (it is directive).
     """
 
+    enabled: bool = True
     gate: str | None = None
     axes: dict[str, Any] = Field(default_factory=dict)
     covariant_axes: dict[str, Any] = Field(default_factory=dict)
+    execution: SweepExecution = Field(default_factory=SweepExecution)
+
+    def declares_axes(self) -> bool:
+        """Whether the block lists anything to expand, enabled or not."""
+        return bool(self.axes or self.covariant_axes)
 
     def is_active(self) -> bool:
-        """Whether this block declares anything to expand.
+        """Whether this block asks for a sweep: enabled, and declaring axes.
 
         A block present but empty is not a sweep. Projects default the field to an
         empty block so the path exists for an override to address, so "present" and
-        "asked for" have to be different questions.
+        "asked for" have to be different questions. Agrees with the structural
+        :func:`honbu.flow.compose.sweep_is_active`, which reads an absent
+        ``enabled`` as true.
         """
-        return bool(self.axes or self.covariant_axes)
+        return self.enabled and self.declares_axes()
 
 
 class SweepOutputBlock(OutputBlock):

@@ -3,7 +3,8 @@
 Projects fully own their CLI library, command tree, flag names, and help text.
 This module exports reusable building blocks — dash-rule override validation,
 flag-independent configuration source selection, forgiving positional
-``[CONFIG]`` lookup, refusal-versus-defect exit handling, warning emission, and
+``[CONFIG]`` lookup, refusal-versus-defect exit handling, warning emission, non-blocking
+confirmation prompts, and
 documented conventional flag names — with zero Typer dependency.
 
 For ready-made Typer option aliases and mountable command builders, import
@@ -13,6 +14,7 @@ For ready-made Typer option aliases and mountable command builders, import
 from honbu.cli.helpers import (
     CONVENTIONAL_FLAGS,
     DashRuleSplit,
+    confirm,
     emit_warnings,
     exit_on_refusal,
     resolve_positional_config,
@@ -25,6 +27,7 @@ from honbu.cli.helpers import (
 __all__ = [
     "CONVENTIONAL_FLAGS",
     "DashRuleSplit",
+    "confirm",
     "emit_warnings",
     "exit_on_refusal",
     "resolve_positional_config",

@@ -201,7 +201,13 @@ flag-agnostic wording by default and accept optional CLI hints.
 `validate_override_tokens`, `split_dash_rule`, `select_config_source`,
 `resolve_positional_config` (two-channel deduplicated lookup across direct path
 and search path, refusing 0 matches, ambiguous >1 unique matches, and run
-directories), `exit_on_refusal`, `emit_warnings`, and `CONVENTIONAL_FLAGS`.
+directories), `confirm`, `exit_on_refusal`, `emit_warnings`, and
+`CONVENTIONAL_FLAGS` (including `yes` → `--yes`).
+
+`confirm(question, *, yes)` SHALL return true without prompting when `yes` is set;
+SHALL refuse, naming the `--yes` flag, when standard input is not a terminal and
+`yes` is not set, so a non-interactive invocation never blocks; and otherwise SHALL
+prompt with a default of no.
 
 #### Scenario: Dash-rule catches mistyped options in overrides
 - **WHEN** a dash-prefixed token lands in override tokens passed to
@@ -237,17 +243,32 @@ directories), `exit_on_refusal`, `emit_warnings`, and `CONVENTIONAL_FLAGS`.
   is passed to `resolve_positional_config`
 - **THEN** it refuses hinting `--resolved` or `--fork-from`
 
+#### Scenario: Confirmation bypassed
+- **WHEN** `confirm` is called with `yes=True`
+- **THEN** it returns true without reading input
+
+#### Scenario: Non-interactive confirmation without --yes
+- **WHEN** `confirm` is called with `yes=False` and standard input is not a terminal
+- **THEN** it refuses naming `--yes` instead of waiting for input
+
+#### Scenario: Interactive default is no
+- **WHEN** a user presses enter at the confirmation prompt
+- **THEN** `confirm` returns false
+
 ### Requirement: Opt-in Typer presets (`honbu.cli.presets`)
 `honbu.cli.presets` SHALL provide optional Typer presets: `HYDRA_CONTEXT_SETTINGS`,
-option factories and `Annotated` aliases (`ConfigOpt` exposing `-c`/`--config`),
-`build_materialize_command` (using `--clobber` and optional `--from <file>`),
-and N-way `build_compare_command` accepting `@default`, `@packaged`,
-`@packaged:<name>`, run directories, and forgiving config names/paths.
+option factories and `Annotated` aliases (`ConfigOpt` exposing `-c`/`--config`,
+`YesOpt` exposing `-y`/`--yes`), `build_materialize_command` (using `--clobber` and
+optional `--from <file>`), and N-way `build_compare_command` accepting `@default`,
+`@packaged`, `@packaged:<name>`, run directories, and forgiving config names/paths.
+Flags that select a project's own stages (for example plan-only or prepare-only
+sweep invocations) SHALL remain project-defined rather than presets.
 
 #### Scenario: One-line adoption of conventional Typer options
 - **WHEN** a project imports option aliases from `honbu.cli.presets`
-- **THEN** its commands share consistent flag names (including `-c`/`--config`),
-  types, and help text while retaining full Typer validation and completion
+- **THEN** its commands share consistent flag names (including `-c`/`--config`
+  and `-y`/`--yes`), types, and help text while retaining full Typer validation
+  and completion
 
 #### Scenario: Customized flag spelling via factory
 - **WHEN** a project uses an option factory to rename a flag or customize help

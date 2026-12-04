@@ -49,6 +49,7 @@ from honbu.core.hashes import (
 )
 from honbu.core.markers import (
     DERIVED,
+    CONTENT_DIGEST,
     DIRECTIVE,
     IDENTITY,
     PORTABLE_PATH,
@@ -63,6 +64,7 @@ from honbu.core.markers import (
     unmarked_path_fields,
 )
 from honbu.core.model import DEFER, Deferred, StrictModel, backend_kwargs
+from honbu.core.toggle import DisabledToggle, Toggle, ToggleBlock
 from honbu.errors import (
     CanonicalizationError,
     DeclarationError,
@@ -81,9 +83,11 @@ __all__ = [
     "CanonicalizationError",
     "DEFER",
     "DERIVED",
+    "CONTENT_DIGEST",
     "DIRECTIVE",
     "DeclarationError",
     "Deferred",
+    "DisabledToggle",
     "ExperimentConfig",
     "FannedHash",
     "FieldHash",
@@ -108,6 +112,8 @@ __all__ = [
     "TemplateError",
     "TemplatedIdentity",
     "TemplatedString",
+    "Toggle",
+    "ToggleBlock",
     "__version__",
     "backend_kwargs",
     "project_fields",

@@ -43,6 +43,7 @@ from honbu.cli.presets import (
     ForkFromOpt,
     ResolvedOpt,
     ResumeOpt,
+    YesOpt,
     build_compare_command,
     config_option,
     resolved_option,
@@ -686,3 +687,56 @@ def test_resolve_positional_run_ref_accepts_valid_shapes_and_refuses_invalid(tmp
         resolve_positional_run_ref(tmp_path / "nope")
     with pytest.raises(RefusalError, match="empty"):
         resolve_positional_run_ref("   ")
+
+
+# --------------------------------------------------------------------------- #
+# confirmation
+# --------------------------------------------------------------------------- #
+
+
+class _Tty(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_confirm_with_yes_never_reads_input():
+    from honbu.cli import confirm
+
+    class Exploding(_Tty):
+        def readline(self, *args):  # pragma: no cover - must not be called
+            raise AssertionError("read input despite yes=True")
+
+    assert confirm("Run 12 children?", yes=True, stdin=Exploding()) is True
+
+
+def test_confirm_refuses_without_a_terminal_naming_the_flag():
+    from honbu.cli import confirm
+
+    with pytest.raises(RefusalError, match="--yes"):
+        confirm("Run 12 children?", yes=False, stdin=io.StringIO("y\n"))
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("\n", False), ("n\n", False), ("y\n", True), ("Yes\n", True)])
+def test_confirm_prompts_and_defaults_to_no(answer, expected):
+    from honbu.cli import confirm
+
+    out = io.StringIO()
+    assert confirm("Run 12 children?", yes=False, stdin=_Tty(answer), stdout=out) is expected
+    assert out.getvalue() == "Run 12 children? [y/N] "
+
+
+def test_yes_preset_accepts_both_spellings():
+    from honbu.cli import CONVENTIONAL_FLAGS
+
+
+    assert CONVENTIONAL_FLAGS["yes"] == "--yes"
+    app = typer.Typer()
+
+    @app.command()
+    def go(yes: YesOpt = False) -> None:
+        print(f"yes={yes}")
+
+    runner = CliRunner()
+    assert "yes=True" in runner.invoke(app, ["-y"]).output
+    assert "yes=True" in runner.invoke(app, ["--yes"]).output
+    assert "yes=False" in runner.invoke(app, []).output

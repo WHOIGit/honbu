@@ -93,8 +93,17 @@ def override_key(token: str) -> str | None:
     return key or None
 
 
+def _raw_override_key(token: str) -> str | None:
+    """The literal key of an override token, prefixes and slashes trimmed, ``@`` kept."""
+    key = token.lstrip("+~").split("=", 1)[0].strip().strip("/")
+    return key or None
+
+
 def check_no_override_contests_an_axis(
-    axes: Sequence[Axis], overrides: Sequence[str]
+    axes: Sequence[Axis],
+    overrides: Sequence[str],
+    *,
+    group_paths: Mapping[str, str] | None = None,
 ) -> None:
     """Refuse an override that assigns a path the sweep already sweeps.
 
@@ -108,11 +117,19 @@ def check_no_override_contests_an_axis(
     ``data.split=val`` survives every selection and leaks into all children instead
     of being replaced by the chosen file.
 
+    A group selection or deletion (``key=option``, ``~key``) whose key is declared
+    in ``group_paths`` addresses the declared path, so ``backbone=x`` contests an
+    axis on ``model.image_input.backbone`` when that is where ``backbone`` lands.
+
     Overrides addressing the block itself redefine the sweep and are left alone.
     """
     claimed = {path: axis for axis in axes for path in axis.paths}
+    by_group_key = {key: path for path, key in (group_paths or {}).items()}
     for token in overrides:
-        key = override_key(token)
+        raw = _raw_override_key(token)
+        key = by_group_key.get(raw) if raw is not None else None
+        if key is None:
+            key = override_key(token)
         if key is None or key == SWEEP_BLOCK or key.startswith(f"{SWEEP_BLOCK}."):
             continue
         for path, axis in claimed.items():
@@ -182,7 +199,8 @@ def sweep_composers(
     """Build ``(compose_child, compose_without)`` callbacks for group axes (D24).
 
     Automatically forwards all non-sweep ``overrides`` and ``extra_dirs``, and
-    translates nested dotted group paths to Hydra slash syntax
+    translates a group axis path to its Hydra override key: the key declared in
+    ``ComposeSpec.group_paths`` when there is one, otherwise slash syntax
     (``model.head`` → ``model/head=<option>`` and ``~model/head``). When
     ``file_path`` is supplied, composes through :func:`compose_file` so authored
     file roots keep their own directory primary with ``compose_spec`` as fallback.
@@ -198,6 +216,8 @@ def sweep_composers(
     ]
 
     def _group_syntax(dotted: str) -> str:
+        if compose_spec is not None:
+            return compose_spec.group_key(dotted)
         return dotted.replace(".", "/")
 
     def _compose(extra_overrides: Sequence[str]) -> dict[str, Any]:
@@ -310,7 +330,9 @@ def plan_sweep(
     axes = sweep_axes(block, root_type=resolved_root)
     check_no_path_claimed_twice(axes)
     check_axis_paths(axes, root_type=resolved_root, composed=composed)
-    check_no_override_contests_an_axis(axes, overrides)
+    check_no_override_contests_an_axis(
+        axes, overrides, group_paths=spec.group_paths if spec is not None else None
+    )
     if without_cb is not None:
         check_no_group_is_shadowed(axes, compose_without=without_cb)
     return SweepPlan(

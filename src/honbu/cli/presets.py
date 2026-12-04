@@ -103,6 +103,15 @@ def resume_option(
     return typer.Option(*decls, help=help)
 
 
+def yes_option(
+    *param_decls: str,
+    help: str = "Answer yes to confirmation prompts (required when stdin is not a terminal).",
+) -> Any:
+    """Typer option factory for skipping confirmation (``-y`` / ``--yes``)."""
+    decls = param_decls or ("-y", CONVENTIONAL_FLAGS["yes"])
+    return typer.Option(*decls, help=help)
+
+
 # --------------------------------------------------------------------------- #
 # ready-made Annotated aliases
 # --------------------------------------------------------------------------- #
@@ -114,6 +123,7 @@ ForkArtifactOpt = Annotated[str | None, fork_artifact_option()]
 ConfigDirsOpt = Annotated[list[Path] | None, config_dirs_option()]
 ClobberOpt = Annotated[bool, clobber_option()]
 ResumeOpt = Annotated[bool, resume_option()]
+YesOpt = Annotated[bool, yes_option()]
 
 
 # --------------------------------------------------------------------------- #

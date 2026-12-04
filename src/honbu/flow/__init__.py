@@ -37,6 +37,9 @@ from honbu.flow.compose import (
     refuse_active_sweep_block,
     resolved_config_path,
     sweep_is_active,
+    sweep_is_disabled,
+    sweep_declares_axes,
+    disabled_sweep_paths,
 )
 from honbu.flow.load import LoadedConfig, load_config, parent_record
 from honbu.flow.manifest import RESERVED_EVENTS, Manifest, RunState
@@ -102,5 +105,8 @@ __all__ = [
     "resolved_digest",
     "strip_resolved_only",
     "sweep_is_active",
+    "sweep_is_disabled",
+    "sweep_declares_axes",
+    "disabled_sweep_paths",
     "write_bundle",
 ]

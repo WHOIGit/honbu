@@ -38,14 +38,15 @@ marker. It can be a validation rule: if validation reduces a disabled block to
   scheduler: Toggle[CosineScheduler | StepScheduler] = Field(default_factory=DisabledToggle)
   ```
 
-  `Toggle[...]` expands to an `Annotated` union with a before-validator: when the
+  `Toggle[...]` expands to an `Annotated` union with a wrap validator: when the
   input says `enabled: false`, the keys are checked against the union of every
   variant's declared fields and the value validates as `DisabledToggle` (a
   `ToggleBlock` with no other fields); otherwise the discriminated union validates
   normally.
 
-### 2. Discard in a before-validator, dump through a wrap serializer
-`ToggleBlock` runs a `mode="before"` validator: when `enabled` is false, it checks
+### 2. Discard in a wrap validator, dump through a wrap serializer
+`ToggleBlock` runs a `mode="wrap"` model validator (so it can record discards on the
+validated instance): when `enabled` is false, it checks
 remaining keys against declared fields (refusing undeclared ones), records the
 discarded key names in a private attribute, and validates the rest as defaults. A
 `@model_serializer(mode="wrap")` dumps a disabled block as `{"enabled": False}` only,

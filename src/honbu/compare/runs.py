@@ -938,11 +938,17 @@ def compare_sweep(
     project: ProjectSpec | None = None,
     config_hash_name: str | None = None,
     on_unreconcilable: OnUnreconcilable = "warn",
+    refresh: bool = True,
 ) -> RunComparison:
-    """Roll up and compare all active children of a prepared sweep (D6, D23)."""
-    from honbu.sweeps.progress import refresh_sweep
+    """Roll up and compare all active children of a prepared sweep (D6, D23).
 
-    status = refresh_sweep(Path(sweep_dir))
+    ``refresh=True`` rewrites the sweep's progress cache (``manifest.json``) as it
+    scans; ``refresh=False`` scans read-only, for inspection commands that must
+    not write into the sweep directory.
+    """
+    from honbu.sweeps.progress import refresh_sweep, scan_sweep
+
+    status = refresh_sweep(Path(sweep_dir)) if refresh else scan_sweep(Path(sweep_dir))
     present = [child for child in status.current if not child.missing]
     missing_children = [child for child in status.current if child.missing]
 

@@ -23,6 +23,7 @@ the reader.
 | `DIRECTIVE` | yes | an instruction to the framework, authored by hand |
 | `RESOLVED_ONLY` | no | may not be authored, but is part of the configuration |
 | `IDENTITY` | no | records this field's value in the run manifest's identities (orthogonal to origin — e.g. `run_id`, `config_id`, `sweep_id`) |
+| `CONTENT_DIGEST` | no — substituted | a file reference (weights, an input artifact): digest sources carry the file's SHA-256 instead of the path when it names an existing local file; remote URIs and names hash verbatim |
 | `FromHash(name)` | — | binds the field to a declared hash |
 
 The four exclusions differ in *why*. Three are about provenance — Honbu generated it,

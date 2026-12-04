@@ -44,9 +44,10 @@ flow layer and the typed layer cannot disagree.
 ### 2. Disabled sweep in a single command
 `resolve` sees an inactive block and proceeds. It emits one warning: `sweep is
 disabled; running base values: optimizer.lr=0.0003, runtime.seed=123` (covariant
-axes list each path they claim). The block is stripped from the resolved
-configuration (it already never contributes to digests); the composed artifact
-keeps it.
+axes list each path they claim). The disabled block is dropped before validation, so
+the resolved configuration carries only the project's empty default block — exactly
+what a prepared child carries (it never contributes to digests); the composed
+artifact keeps it.
 
 `resolve(..., allow_sweep_block=True)` stays as the internal escape hatch used by
 preparation, preview, and inspection commands that must resolve a base
@@ -66,7 +67,10 @@ class SweepBlock(StrictModel):
     execution: SweepExecution = Field(default_factory=SweepExecution)
 ```
 `execute_sweep(..., on_error: ErrorPolicy | None = None)`: `None` reads the policy
-from the sweep's persisted `config/composed.yaml` block; an explicit value wins.
+the sweep was prepared with — `prepare_sweep` records the *validated* block's
+`execution` in `config/index.json` (so a subclassed project default counts, not only
+what was authored), falling back to the persisted `config/composed.yaml` block and
+then `stop`; an explicit value wins.
 Projects override the default by subclassing (`image-classifier-dojo` defaults to
 `continue` for long unattended runs).
 
@@ -94,7 +98,10 @@ class SweepPreview:
     warnings: tuple[str, ...]
 ```
 `prepare_sweep` is refactored to call the same planning core, so the "writes what
-preview reported" property holds by construction. `render_sweep_plan` produces a
+preview reported" property holds by construction. (`SweepPreview` also carries
+`sweep_hash` and `gate`, and `PreviewChild.run_dir` is `None` for a skipped child,
+which never resolved to a directory.) Group-axis composition is cached per distinct
+selection, and a composition failure is re-raised naming the axis and option. `render_sweep_plan` produces a
 plain-text table (index, axis values, gate, disposition) headed by counts
 (`12 children: 12 new`).
 

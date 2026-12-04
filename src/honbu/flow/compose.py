@@ -23,13 +23,14 @@ model is a default root plus overrides.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from hydra import compose, initialize_config_dir
 from hydra.errors import HydraException
 from omegaconf import OmegaConf, open_dict
+from omegaconf.errors import MissingMandatoryValue
 
 from honbu.errors import RefusalError
 
@@ -48,11 +49,26 @@ class ComposeSpec:
     a directory relative to the working directory that shadows them (or ``None``
     for packaged-only composition). Precedence runs explicit → local → packaged,
     so a checkout can override a shipped default without editing it.
+
+    ``group_paths`` declares, for a configuration path filled by a group whose
+    directory differs from that path, the Hydra override key that selects it —
+    ``{"model.image_input.backbone": "backbone"}`` for files carrying
+    ``# @package model.image_input.backbone`` in group ``backbone``, or a mounted
+    key such as ``"backbone@model.aux.backbone"``. Group sweep axes, the
+    group-shadow check, and the contested-override check use it; an undeclared
+    path keeps the slash translation (``model.head`` → ``model/head``). Honbu never
+    infers it from Hydra internals or file headers. Keys are checked against the
+    root schema when a :class:`~honbu.flow.project.ProjectSpec` is built.
     """
 
     packaged: str | None = None
     local: str | None = "configs"
     config_name: str = "config"
+    group_paths: Mapping[str, str] = field(default_factory=dict, hash=False, compare=True)
+
+    def group_key(self, path: str) -> str:
+        """The Hydra override key selecting the group that fills ``path``."""
+        return self.group_paths.get(path) or path.replace(".", "/")
 
 
 @dataclass(frozen=True)
@@ -318,22 +334,86 @@ def check_overrides(overrides: Sequence[str]) -> None:
 SWEEP_AXIS_CONTAINERS = ("axes", "covariant_axes")
 
 
-def sweep_is_active(composed: Mapping[str, Any]) -> bool:
-    """Whether a composed configuration asks for a sweep.
+def _sweep_enabled(block: Mapping[str, Any]) -> bool:
+    """A block's enable switch, read structurally. Absent means enabled."""
+    value = block.get("enabled", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off")
+    return bool(value)
 
-    Deliberately structural rather than typed. The sweep capability owns the block's
-    schema and lives a layer above this one, so asking the question properly here
-    would invert the dependency for a dict lookup. What flow needs to know is only
-    whether to hand off, and that is visible without the schema.
-    """
+
+def sweep_declares_axes(composed: Mapping[str, Any]) -> bool:
+    """Whether a composed configuration's sweep block lists axes, enabled or not."""
     block = composed.get(SWEEP_BLOCK)
     if not isinstance(block, Mapping):
         return False
     return any(bool(block.get(name)) for name in SWEEP_AXIS_CONTAINERS)
 
 
+def sweep_is_active(composed: Mapping[str, Any]) -> bool:
+    """Whether a composed configuration asks for a sweep: enabled, with axes.
+
+    Deliberately structural rather than typed. The sweep capability owns the block's
+    schema and lives a layer above this one, so asking the question properly here
+    would invert the dependency for a dict lookup. What flow needs to know is only
+    whether to hand off, and that is visible without the schema. An absent
+    ``enabled`` reads as enabled, exactly as the typed ``SweepBlock.is_active``.
+    """
+    block = composed.get(SWEEP_BLOCK)
+    if not isinstance(block, Mapping) or not _sweep_enabled(block):
+        return False
+    return sweep_declares_axes(composed)
+
+
+def sweep_is_disabled(composed: Mapping[str, Any]) -> bool:
+    """Whether the configuration carries a sweep block switched off by ``enabled``."""
+    block = composed.get(SWEEP_BLOCK)
+    return isinstance(block, Mapping) and not _sweep_enabled(block)
+
+
+def disabled_sweep_paths(composed: Mapping[str, Any]) -> tuple[str, ...]:
+    """Every configuration path a *disabled* sweep block would have swept.
+
+    Structural, like :func:`sweep_is_active`: axis keys are flattened until a list
+    (the nested override spelling and the flat dotted spelling land alike), and a
+    covariant axis contributes every path its options assign.
+    """
+    if not sweep_is_disabled(composed):
+        return ()
+    block = composed[SWEEP_BLOCK]
+    paths: list[str] = []
+
+    def axes_walk(node: Any, prefix: str) -> None:
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                axes_walk(value, f"{prefix}.{key}" if prefix else str(key))
+        elif prefix:
+            paths.append(prefix)
+
+    def option_walk(node: Any, prefix: str) -> None:
+        if isinstance(node, Mapping) and node:
+            for key, value in node.items():
+                option_walk(value, f"{prefix}.{key}" if prefix else str(key))
+        elif prefix:
+            paths.append(prefix)
+
+    axes = block.get("axes")
+    if isinstance(axes, Mapping):
+        axes_walk(axes, "")
+    covariant = block.get("covariant_axes")
+    if isinstance(covariant, Mapping):
+        for options in covariant.values():
+            if isinstance(options, Sequence) and not isinstance(options, (str, bytes)):
+                for option in options:
+                    option_walk(option, "")
+    return tuple(dict.fromkeys(paths))
+
+
 def refuse_active_sweep_block(composed: Mapping[str, Any], *, invocation: str) -> None:
-    """Refuse to run a single command against a configuration describing many.
+    """Refuse to run a single command against an *active* sweep block.
+
+    A disabled block (``sweep.enabled=false``) is not refused: the command runs once
+    from base values, and resolution warns which ones.
 
     One command, one target. A configuration with two axes describes twelve runs;
     running it would produce exactly one, from the base values — an arbitrary point
@@ -448,7 +528,16 @@ def compose_with_choices(
     raw_choices = OmegaConf.to_container(choices_node, resolve=False) if choices_node else {}
     with open_dict(composed):
         del composed["hydra"]
-    container = OmegaConf.to_container(composed, resolve=True)
+    try:
+        # A `???` (mandatory) value the caller never supplied must not slip
+        # through as null; name the key instead.
+        container = OmegaConf.to_container(composed, resolve=True, throw_on_missing=True)
+    except MissingMandatoryValue as exc:
+        key = getattr(exc, "full_key", None) or str(exc)
+        raise RefusalError(
+            f"composition failed: missing mandatory value {key!r}; supply it as an "
+            f"override, for example {key}=<value>"
+        ) from None
     if not isinstance(container, dict):
         raise RefusalError("composed configuration is not a mapping")
     return Composition(

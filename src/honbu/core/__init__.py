@@ -53,6 +53,7 @@ from honbu.core.identifiers import deterministic_id, fresh_seed
 from honbu.core.io import atomic_write, atomic_write_json, atomic_write_text, read_json
 from honbu.core.markers import (
     DERIVED,
+    CONTENT_DIGEST,
     DIRECTIVE,
     IDENTITY,
     TEMPLATED,
@@ -61,6 +62,7 @@ from honbu.core.markers import (
     RESOLVED_ONLY,
     WILDCARD,
     DerivedMarker,
+    ContentDigestMarker,
     DirectiveMarker,
     PathMarker,
     PortablePath,
@@ -85,6 +87,12 @@ from honbu.core.markers import (
     unmarked_path_fields,
 )
 from honbu.core.model import DEFER, Deferred, StrictModel, backend_kwargs
+from honbu.core.toggle import (
+    DisabledToggle,
+    Toggle,
+    ToggleBlock,
+    collect_toggle_warnings,
+)
 from honbu.core.paths import (
     is_absolute_uri,
     is_cwd_relative,
@@ -119,6 +127,7 @@ __all__ = [
     "CONFIG_HASH_NAME",
     "DEFER",
     "DERIVED",
+    "CONTENT_DIGEST",
     "DIRECTIVE",
     "IDENTITY",
     "TEMPLATED",
@@ -130,8 +139,10 @@ __all__ = [
     "WILDCARD",
     "ByteHash",
     "DerivedMarker",
+    "ContentDigestMarker",
     "DirectiveMarker",
     "Deferred",
+    "DisabledToggle",
     "ExperimentConfig",
     "FannedHash",
     "FromHash",
@@ -159,6 +170,8 @@ __all__ = [
     "TemplateContext",
     "TemplateFunctionSpec",
     "TemplateRegistry",
+    "Toggle",
+    "ToggleBlock",
     "atomic_write",
     "atomic_write_json",
     "atomic_write_text",
@@ -168,6 +181,7 @@ __all__ = [
     "canonical_text",
     "check_field_path",
     "clear_contents",
+    "collect_toggle_warnings",
     "container_element_model",
     "container_element_models",
     "describe_manifest",

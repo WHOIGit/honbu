@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +43,11 @@ from honbu.core.canonical import (
 )
 from honbu.core.io import atomic_write_json, read_json
 from honbu.core.markers import (
+    WILDCARD,
+    ContentDigestMarker,
     check_field_path,
     excluded_source_paths,
+    marked_field_paths,
     identity_bindings,
     is_resolved_only,
     parse_dotted,
@@ -251,7 +255,45 @@ def project_model(
         prune_path(source, parse_dotted(dotted))
     for path in excluded_source_paths(model_type):
         prune_path(source, path)
+    for path in marked_field_paths(model_type, ContentDigestMarker):
+        _digest_file_references(source, path)
     return source
+
+
+def _digest_file_references(node: Any, path: Sequence[str]) -> None:
+    """Replace each local-file value at ``path`` with the file's content digest."""
+    if not path:
+        return
+    head, rest = path[0], path[1:]
+    if head == WILDCARD:
+        children = node.values() if isinstance(node, Mapping) else (
+            node if isinstance(node, list) else ()
+        )
+        for child in children:
+            _digest_file_references(child, rest)
+        return
+    if not isinstance(node, dict) or head not in node:
+        return
+    if rest:
+        _digest_file_references(node[head], rest)
+        return
+    value = node[head]
+    if isinstance(value, str) and value and "://" not in value:
+        candidate = Path(value).expanduser()
+        if candidate.is_file():
+            node[head] = _cached_file_digest(candidate.resolve())
+
+
+def _cached_file_digest(path: Path) -> str:
+    stat = path.stat()
+    return _file_digest_for(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=256)
+def _file_digest_for(path: str, size: int, mtime_ns: int) -> str:
+    """One read per file version, however many sweep children reference it."""
+    del size, mtime_ns  # cache key only
+    return file_digest(path)
 
 
 def project_fields(declaration: FieldHash, context: Mapping[str, Any]) -> dict[str, Any]:

@@ -739,3 +739,62 @@ def test_augment_target_command_validation_and_portable_vs_absolute_resolution(t
             existing_target=existing,
             replay=False,
         )
+
+
+# --------------------------------------------------------------------------- #
+# toggle blocks
+# --------------------------------------------------------------------------- #
+
+
+def test_a_disabled_toggle_warns_once_and_resolves_to_its_switch(tmp_path):
+    import yaml
+
+    from honbu import ToggleBlock
+    from honbu.flow import initialize_run
+
+    class EarlyStop(ToggleBlock):
+        monitor: str | None = None
+        patience: int = 10
+
+    class RootT(Root):
+        early_stop: EarlyStop = Field(default_factory=EarlyStop)
+
+    hashes = HashRegistry(
+        [FieldHash(name="config_hash", include=["experiment", "data", "early_stop"])],
+        root_type=RootT,
+    )
+    command = CommandSpec(name=("train",), target=TARGET, hashes=("config_hash",))
+
+    def run(patience, *, enabled=False):
+        composed = {
+            **COMPOSED,
+            "output_root": str(tmp_path / f"runs-{patience}-{enabled}"),
+            "early_stop": {"enabled": enabled, "patience": patience, "monitor": "val/loss"},
+        }
+        res = resolve(
+            composed, root_type=RootT, command=command, hashes=hashes, context=CONTEXT, cwd=tmp_path
+        )
+        return composed, res
+
+    composed, res = run(3)
+    toggle_warnings = [w for w in res.warnings if "disabled" in w]
+    assert toggle_warnings == ["early_stop is disabled; ignored: monitor, patience"]
+    assert res.config.model_dump(mode="json")["early_stop"] == {"enabled": False}
+
+    written = initialize_run(res, composed=composed, hashes=hashes, argv_text="train")
+    config_dir = written.run_dir / "config"
+    assert yaml.safe_load((config_dir / "resolved.yaml").read_text())["early_stop"] == {
+        "enabled": False
+    }
+    assert yaml.safe_load((config_dir / "composed.yaml").read_text())["early_stop"] == {
+        "enabled": False,
+        "patience": 3,
+        "monitor": "val/loss",
+    }
+
+    _, other = run(30)
+    assert res.config.runtime.config_hash == other.config.runtime.config_hash
+    _, on3 = run(3, enabled=True)
+    _, on30 = run(30, enabled=True)
+    assert on3.config.runtime.config_hash != on30.config.runtime.config_hash
+    assert not [w for w in on3.warnings if "disabled" in w]

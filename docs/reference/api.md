@@ -8,6 +8,10 @@ exists to remove.
 
 ::: honbu.core.model
 
+::: honbu.core.toggle
+    options:
+      members: [ToggleBlock, Toggle, DisabledToggle, collect_toggle_warnings]
+
 ::: honbu.core.blocks
     options:
       members: [ExperimentConfig, RuntimeConfig, HashedRuntimeConfig, OutputBlock, OutputLeaf, validate_root_contract]
@@ -44,7 +48,7 @@ exists to remove.
 
 ::: honbu.flow.compose
     options:
-      members: [ComposeSpec, compose_config, compose_file, build_search_path, check_overrides, sweep_is_active, refuse_active_sweep_block]
+      members: [ComposeSpec, compose_config, compose_file, build_search_path, check_overrides, sweep_is_active, sweep_is_disabled, disabled_sweep_paths, refuse_active_sweep_block]
 
 ::: honbu.flow.load
     options:
@@ -66,17 +70,17 @@ exists to remove.
 
 ::: honbu.cli.helpers
     options:
-      members: [CONVENTIONAL_FLAGS, DashRuleSplit, split_dash_rule, validate_override_tokens, select_config_source, resolve_positional_config, exit_on_refusal, emit_warnings]
+      members: [CONVENTIONAL_FLAGS, DashRuleSplit, split_dash_rule, validate_override_tokens, select_config_source, resolve_positional_config, confirm, exit_on_refusal, emit_warnings]
 
 ::: honbu.cli.presets
     options:
-      members: [HYDRA_CONTEXT_SETTINGS, config_option, resolved_option, fork_from_option, fork_artifact_option, config_dirs_option, clobber_option, resume_option, build_materialize_command, build_compare_command]
+      members: [HYDRA_CONTEXT_SETTINGS, config_option, resolved_option, fork_from_option, fork_artifact_option, config_dirs_option, clobber_option, resume_option, yes_option, build_materialize_command, build_compare_command]
 
 ## Operations
 
 ::: honbu.sweeps.definitions
     options:
-      members: [SweepBlock, SweepDeclaration, SweepOutputBlock, Axis, AxisOption, Coordinate, check_root_declares_sweep, declared_block_type, sweep_block_of, without_sweep_block]
+      members: [SweepBlock, SweepExecution, SweepDeclaration, SweepOutputBlock, Axis, AxisOption, Coordinate, check_root_declares_sweep, declared_block_type, sweep_block_of, without_sweep_block]
 
 ::: honbu.sweeps.plan
     options:
@@ -84,11 +88,11 @@ exists to remove.
 
 ::: honbu.sweeps.prepare
     options:
-      members: [Preparation, PreparedChild, SkippedChild, prepare_sweep, sweep_identity, read_sweep_index]
+      members: [Preparation, PreparedChild, SkippedChild, prepare_sweep, preview_sweep, SweepPreview, PreviewChild, render_sweep_plan, write_commands, is_sweep_dir, sweep_identity, read_sweep_index]
 
 ::: honbu.sweeps.progress
     options:
-      members: [SweepStatus, ChildStatus, ExecutionResult, FailedChild, execute_sweep, child_argv, scan_sweep, refresh_sweep]
+      members: [SweepStatus, ChildStatus, ExecutionResult, FailedChild, execute_sweep, recorded_error_policy, child_argv, subprocess_runner, ChildFailed, scan_sweep, refresh_sweep]
 
 ::: honbu.compare.configs
     options:

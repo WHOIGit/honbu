@@ -568,3 +568,72 @@ def test_searchpath_quotes_directories_with_spaces_commas_equals_and_brackets(tm
         cwd=tmp_path,
     )
     assert composed["data"]["uri"] == "./from-tricky"
+
+
+# --------------------------------------------------------------------------- #
+# declared group override keys
+# --------------------------------------------------------------------------- #
+
+
+def _group_root():
+    from honbu import RuntimeConfig
+
+    class Backbone(StrictModel):
+        name: str = "x"
+
+    class ImageInput(StrictModel):
+        backbone: Backbone = Field(default_factory=Backbone)
+        size: int = 224
+
+    class Model(StrictModel):
+        image_input: ImageInput = Field(default_factory=ImageInput)
+
+    class GroupRoot(StrictModel):
+        experiment: ExperimentConfig
+        runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+        model: Model = Field(default_factory=Model)
+        output_root: PortablePath = Path("./runs")
+        outputs: OutputBlock = Field(default_factory=OutputBlock)
+
+    return GroupRoot
+
+
+def test_a_declared_group_path_is_validated_when_the_project_is_built():
+    from honbu.flow import ComposeSpec as Spec, ProjectSpec
+
+    root = _group_root()
+    ok = ProjectSpec(
+        root_type=root,
+        compose_spec=Spec(group_paths={"model.image_input.backbone": "backbone"}),
+    )
+    assert ok.compose_spec.group_key("model.image_input.backbone") == "backbone"
+    with pytest.raises(DeclarationError, match="model.imgae_input.backbone"):
+        ProjectSpec(
+            root_type=root,
+            compose_spec=Spec(group_paths={"model.imgae_input.backbone": "backbone"}),
+        )
+    with pytest.raises(DeclarationError, match="not a block-typed"):
+        ProjectSpec(
+            root_type=root, compose_spec=Spec(group_paths={"model.image_input.size": "size"})
+        )
+
+
+def test_an_undeclared_group_path_keeps_the_slash_translation():
+    from honbu.flow import ComposeSpec as Spec
+
+    assert Spec().group_key("model.head") == "model/head"
+    assert Spec(group_paths={"a.b": "b@a.b"}).group_key("a.b") == "b@a.b"
+
+
+def test_a_missing_mandatory_value_is_refused_naming_the_key(tmp_path):
+    from honbu.flow import ComposeSpec as Spec
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "config.yaml").write_text("model:\n  weights:\n    uri: ???\n")
+    spec = Spec(packaged=None, local="configs")
+    with pytest.raises(RefusalError, match=r"missing mandatory value 'model.weights.uri'"):
+        compose_config(spec, cwd=tmp_path)
+    assert compose_config(spec, overrides=["model.weights.uri=/x.ckpt"], cwd=tmp_path)[
+        "model"
+    ]["weights"]["uri"] == "/x.ckpt"

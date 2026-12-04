@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from honbu.core.markers import traversable_submodel
+from honbu.core.markers import _direct_models, traversable_submodel
 from honbu.errors import RefusalError
 from honbu.sweeps.definitions import Axis, AxisKind, AxisOption, Coordinate, SweepBlock
 
@@ -192,11 +192,15 @@ def axis_kind(root_type: type[BaseModel], path: str, values: Sequence[Any]) -> A
     if not all(isinstance(value, str) for value in values):
         return "path"
     current: Any = root_type
-    for segment in path.split("."):
+    segments = path.split(".")
+    for idx, segment in enumerate(segments):
         fields = getattr(current, "model_fields", None)
         if not fields or segment not in fields:
             return "path"
-        current = traversable_submodel(fields[segment].annotation)
+        annotation = fields[segment].annotation
+        if idx == len(segments) - 1:
+            return "group" if _direct_models(annotation) else "path"
+        current = traversable_submodel(annotation)
         if current is None:
             return "path"
     return "group"

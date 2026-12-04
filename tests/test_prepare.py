@@ -829,3 +829,405 @@ def test_prepare_sweep_and_plan_sweep_support_authored_file_path_with_group_axes
         assert "lr: 0.5" in resolved_text
         seen_names.add("alpha" if "name: alpha" in resolved_text else "beta")
     assert seen_names == {"alpha", "beta"}
+
+
+# --- enable switch -----------------------------------------------------------
+
+
+def test_an_absent_switch_means_enabled_in_both_checks():
+    raw = {"sweep": {"axes": {"epochs": [1, 2]}}}
+    assert sweep_is_active(raw)
+    assert SweepBlock.model_validate(raw["sweep"]).is_active()
+
+
+def test_a_disabled_block_is_inactive_in_both_checks_and_keeps_its_axes():
+    raw = {"sweep": {"enabled": False, "axes": {"epochs": [1, 2]}}}
+    assert not sweep_is_active(raw)
+    block = SweepBlock.model_validate(raw["sweep"])
+    assert not block.is_active() and block.declares_axes()
+    refuse_active_sweep_block(raw, invocation="train")  # does not refuse
+
+
+def test_preparing_a_disabled_block_is_refused(tmp_path):
+    composed = swept(tmp_path, {"epochs": [10, 20]}, enabled=False)
+    with pytest.raises(RefusalError, match="no active"):
+        prepare(composed, tmp_path)
+
+
+def test_a_disabled_sweep_runs_once_from_base_values_with_one_warning(tmp_path):
+    from honbu.flow import initialize_run, resolve
+    import yaml
+
+    composed = swept(tmp_path, {"lr": [0.3, 0.4]}, enabled=False)
+    composed["sweep"]["covariant_axes"] = {
+        "sched": [{"epochs": 5, "experiment": {"name": "a"}}, {"epochs": 6, "experiment": {"name": "b"}}]
+    }
+    composed["outputs"] = {"dir_template": "single/{runtime.config_id}"}
+    res = resolve(composed, root_type=Root, command=TRAIN, hashes=HASHES, context=CONTEXT, cwd=tmp_path)
+    sweep_warnings = [w for w in res.warnings if w.startswith("sweep is disabled")]
+    assert sweep_warnings == [
+        "sweep is disabled; running base values: lr=0.1, epochs=10, experiment.name=reef"
+    ]
+    run = initialize_run(res, composed=composed, hashes=HASHES, argv_text="train")
+    resolved = yaml.safe_load((run.run_dir / "config" / "resolved.yaml").read_text())
+    stored = yaml.safe_load((run.run_dir / "config" / "composed.yaml").read_text())
+    assert not resolved["sweep"]["axes"] and not resolved["sweep"]["covariant_axes"]
+    assert resolved["sweep"]["enabled"] is True  # the default block, as in a child
+    assert stored["sweep"]["enabled"] is False and stored["sweep"]["axes"] == {"lr": [0.3, 0.4]}
+
+
+def test_re_enabling_by_override_restores_the_authored_axes(tmp_path):
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "config.yaml").write_text(
+        "experiment:\n  name: reef\nepochs: 10\nlr: 0.1\n"
+        f"output_root: {tmp_path / 'runs'}\n"
+        "sweep:\n  enabled: false\n  gate: runtime.config_id\n  axes:\n    lr: [0.1, 0.2]\n"
+    )
+    spec = ComposeSpec(packaged=None, local="configs")
+    off = compose_config(spec, cwd=tmp_path)
+    on = compose_config(spec, overrides=["sweep.enabled=true"], cwd=tmp_path)
+    assert not sweep_is_active(off)
+    assert sweep_is_active(on)
+    assert SweepBlock.model_validate(on["sweep"]).axes == {"lr": [0.1, 0.2]}
+
+
+# --- preview -----------------------------------------------------------------
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
+def preview(composed, tmp_path, **kwargs):
+    from honbu.sweeps import preview_sweep
+
+    kwargs.setdefault("sweep_dir", tmp_path / "sweeps" / "one")
+    kwargs.setdefault("root_type", Root)
+    kwargs.setdefault("hashes", HASHES)
+    return preview_sweep(
+        composed,
+        command=TRAIN,
+        context=CONTEXT,
+        cwd=tmp_path,
+        argv_text="sweep prepare",
+        **kwargs,
+    )
+
+
+def test_preview_writes_nothing(tmp_path):
+    before = _tree(tmp_path)
+    result = preview(swept(tmp_path, {"epochs": [10, 20], "lr": [0.1, 0.2]}), tmp_path)
+    assert len(result) == 4 and {c.disposition for c in result.children} == {"new"}
+    assert _tree(tmp_path) == before
+    assert not (tmp_path / "sweeps").exists() and not (tmp_path / "runs").exists()
+
+
+def test_preview_refuses_exactly_as_preparation_does(tmp_path):
+    composed = swept(tmp_path, {"epochs": [10, 20]})
+    blind = HashRegistry([FieldHash(name="config_hash", include=["experiment"])])
+    messages = []
+    with pytest.raises(RefusalError) as caught:
+        preview(composed, tmp_path, hashes=blind)
+    messages.append(str(caught.value))
+    with pytest.raises(RefusalError) as caught:
+        prepare_sweep(
+            composed, root_type=Root, command=TRAIN, hashes=blind, context=CONTEXT,
+            cwd=tmp_path, sweep_dir=tmp_path / "sweeps" / "one",
+        )
+    messages.append(str(caught.value))
+    assert messages[0] == messages[1]
+    assert "does not distinguish" in messages[0] or "varies by" in messages[0]
+
+
+def test_preview_of_a_partly_run_sweep_reports_each_disposition(tmp_path):
+    from tests.test_sweep_progress import finish
+
+    first = prepare(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path)
+    for child in first.children:
+        finish(child.run_dir)
+    grown = preview(swept(tmp_path, {"epochs": [10, 20, 30, 40]}), tmp_path)
+    assert [c.disposition for c in grown.children] == ["existing"] * 3 + ["new"]
+    assert {c.state for c in grown.of("existing")} == {"completed"}
+
+    shrunk = preview(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    retired = shrunk.of("retired")
+    assert len(retired) == 1 and retired[0].values == {"epochs": 30}
+    assert retired[0].state == "completed"
+
+
+def test_preview_reports_validator_skips_with_their_reason(tmp_path):
+    from pydantic import model_validator
+
+    class Picky(Root):
+        @model_validator(mode="after")
+        def _no_big_lr_long(self):
+            if self.lr > 0.15 and self.epochs > 15:
+                raise ValueError("lr too high for long runs")
+            return self
+
+    composed = swept(tmp_path, {"epochs": [10, 20], "lr": [0.1, 0.2]})
+    result = preview(composed, tmp_path, root_type=Picky)
+    skipped = result.of("skipped")
+    assert len(skipped) == 1 and "lr too high" in skipped[0].reason
+    assert skipped[0].run_dir is None
+
+
+def test_preparation_creates_exactly_what_preview_reported_new(tmp_path):
+    from tests.test_sweep_progress import finish
+
+    first = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    finish(first.children[0].run_dir)
+    composed = swept(tmp_path, {"epochs": [10, 20, 30, 40]})
+    seen = preview(composed, tmp_path)
+    done = prepare(composed, tmp_path)
+    assert {c.run_dir for c in seen.of("new")} == {c.run_dir for c in done.created}
+    assert {c.run_dir for c in seen.of("existing")} == {
+        c.run_dir for c in done.children if not c.created
+    }
+
+
+def test_render_sweep_plan_heads_with_counts_and_lists_each_child(tmp_path):
+    from honbu.sweeps import render_sweep_plan
+
+    prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    text = render_sweep_plan(preview(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path))
+    lines = text.splitlines()
+    assert lines[1] == "3 children: 1 new, 2 existing"
+    assert "epochs" in lines[2] and "runtime.config_id" in lines[2]
+    assert lines[3].startswith("0") and "existing (initialized)" in lines[3]
+    assert lines[5].startswith("2") and lines[5].endswith("new")
+
+
+# --- commands.txt, sweep hash provenance, detection --------------------------
+
+
+def test_commands_list_one_resume_per_child(tmp_path):
+    result = prepare(
+        swept(tmp_path, {"epochs": [10, 20], "lr": [0.1, 0.2]}),
+        tmp_path,
+        argv_prefix=["dojo", "train"],
+    )
+    lines = (result.sweep_dir / "commands.txt").read_text().splitlines()
+    assert lines == [
+        f"dojo train --resolved {child.run_dir} --resume" for child in result.children
+    ]
+
+
+def test_commands_quote_paths_with_spaces(tmp_path):
+    import shlex
+
+    spaced = tmp_path / "with space"
+    spaced.mkdir()
+    composed = swept(spaced, {"epochs": [10, 20]})
+    result = prepare(composed, spaced, argv_prefix=["dojo", "train"])
+    for line, child in zip(
+        (result.sweep_dir / "commands.txt").read_text().splitlines(), result.children
+    ):
+        assert shlex.split(line) == ["dojo", "train", "--resolved", str(child.run_dir), "--resume"]
+        assert "'" in line
+
+
+def test_commands_omit_completed_children_and_are_rewritten(tmp_path):
+    from tests.test_sweep_progress import finish
+
+    composed = swept(tmp_path, {"epochs": [10, 20, 30]})
+    first = prepare(composed, tmp_path, argv_prefix=["x"])
+    finish(first.children[0].run_dir)
+    finish(first.children[1].run_dir)
+    again = prepare(composed, tmp_path, argv_prefix=["x"])
+    lines = (again.sweep_dir / "commands.txt").read_text().splitlines()
+    assert lines == [f"x --resolved {first.children[2].run_dir} --resume"]
+
+
+def test_no_prefix_writes_no_commands(tmp_path):
+    result = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    assert not (result.sweep_dir / "commands.txt").exists()
+
+
+def test_children_carry_the_sweep_hash(tmp_path):
+    result = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    for child in result.children:
+        record = json.loads((child.run_dir / CONFIG_DIRNAME / CHILD_COORDINATE_NAME).read_text())
+        assert record["sweep_hash"] == result.sweep_hash
+        assert record["sweep_id"] == result.sweep_id
+        member = [e for e in Manifest.load(child.run_dir).data["timeline"] if e.get("event") == "sweep:member"]
+        assert member and member[0]["sweep_hash"] == result.sweep_hash
+
+
+def test_is_sweep_dir_tells_a_sweep_from_a_run(tmp_path):
+    from honbu.sweeps import is_sweep_dir
+
+    result = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    assert is_sweep_dir(result.sweep_dir)
+    assert not is_sweep_dir(result.children[0].run_dir)
+    assert not is_sweep_dir(tmp_path / "nowhere")
+
+
+def test_the_index_records_the_validated_execution_policy(tmp_path):
+    result = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    assert read_sweep_index(result.sweep_dir)["execution"] == {"on_error": "stop"}
+
+
+# --- declared group override keys --------------------------------------------
+
+
+class Backbone(StrictModel):
+    name: str
+    width: int = 1
+
+
+class ImageInput(StrictModel):
+    backbone: Backbone
+
+
+class ModelBlock(StrictModel):
+    image_input: ImageInput
+
+
+class WithBackbone(Root):
+    model: ModelBlock
+
+
+BACKBONE_HASHES = HashRegistry(
+    [FieldHash(name="config_hash", include=["experiment", "epochs", "model"])]
+)
+
+
+def _backbone_configs(tmp_path, *, base_extra: str = "") -> ComposeSpec:
+    configs = tmp_path / "configs"
+    (configs / "backbone" / "timm").mkdir(parents=True)
+    (configs / "backbone" / "torchvision").mkdir(parents=True)
+    (configs / "config.yaml").write_text(
+        "defaults:\n  - backbone: timm/convnext_tiny\n  - _self_\n"
+        "experiment:\n  name: reef\nepochs: 10\n"
+        f"output_root: {tmp_path / 'runs'}\n"
+        "outputs:\n  dir_template: '{runtime.sweep_id}/{runtime.config_id}'\n"
+        "sweep:\n  gate: runtime.config_id\n"
+        + base_extra
+    )
+    header = "# @package model.image_input.backbone\n"
+    (configs / "backbone" / "timm" / "convnext_tiny.yaml").write_text(header + "name: convnext_tiny\n")
+    (configs / "backbone" / "torchvision" / "efficientnet_b0.yaml").write_text(
+        header + "name: efficientnet_b0\nwidth: 2\n"
+    )
+    return ComposeSpec(
+        packaged=None,
+        local="configs",
+        group_paths={"model.image_input.backbone": "backbone"},
+    )
+
+
+AXIS = "sweep.axes.model.image_input.backbone=[timm/convnext_tiny,torchvision/efficientnet_b0]"
+
+
+def _prepare_backbones(tmp_path, spec, overrides, *, fn=prepare_sweep):
+    composed = compose_config(spec, overrides=overrides, cwd=tmp_path)
+    return fn(
+        composed,
+        root_type=WithBackbone,
+        command=TRAIN,
+        hashes=BACKBONE_HASHES,
+        context=CONTEXT,
+        cwd=tmp_path,
+        sweep_dir=tmp_path / "sweeps" / "bb",
+        compose_spec=spec,
+        overrides=overrides,
+    )
+
+
+def test_a_declared_group_path_composes_children_with_its_override_key(tmp_path):
+    import yaml
+
+    spec = _backbone_configs(tmp_path)
+    result = _prepare_backbones(tmp_path, spec, [AXIS])
+    names = {}
+    for child in result.children:
+        resolved = yaml.safe_load((child.run_dir / CONFIG_DIRNAME / "resolved.yaml").read_text())
+        names[child.coordinate.values["model.image_input.backbone"]] = resolved["model"][
+            "image_input"
+        ]["backbone"]["name"]
+    assert names == {
+        "timm/convnext_tiny": "convnext_tiny",
+        "torchvision/efficientnet_b0": "efficientnet_b0",
+    }
+
+
+def test_a_declared_group_shadowed_by_the_base_is_refused(tmp_path):
+    spec = _backbone_configs(
+        tmp_path, base_extra="model:\n  image_input:\n    backbone:\n      width: 7\n"
+    )
+    with pytest.raises(RefusalError, match="supplies 'model.image_input.backbone' directly"):
+        _prepare_backbones(tmp_path, spec, [AXIS])
+
+
+@pytest.mark.parametrize("contest", ["backbone=timm/convnext_tiny", "~backbone"])
+def test_a_group_key_override_contests_a_declared_axis(tmp_path, contest):
+    spec = _backbone_configs(tmp_path)
+    composed = compose_config(spec, overrides=[AXIS], cwd=tmp_path)
+    with pytest.raises(RefusalError, match="'model.image_input.backbone'") as caught:
+        prepare_sweep(
+            composed,
+            root_type=WithBackbone,
+            command=TRAIN,
+            hashes=BACKBONE_HASHES,
+            context=CONTEXT,
+            cwd=tmp_path,
+            sweep_dir=tmp_path / "sweeps" / "bb",
+            compose_spec=spec,
+            overrides=[AXIS, contest],
+        )
+    assert "sweep.axes.model.image_input.backbone=[...]" in str(caught.value)
+
+
+def test_an_unknown_option_of_a_declared_group_is_refused_at_preview(tmp_path):
+    from honbu.sweeps import preview_sweep
+
+    spec = _backbone_configs(tmp_path)
+    overrides = ["sweep.axes.model.image_input.backbone=[timm/convnext_tiny,timm/nope]"]
+    before = _tree(tmp_path)
+    with pytest.raises(RefusalError, match="option 'timm/nope'") as caught:
+        _prepare_backbones(tmp_path, spec, overrides, fn=preview_sweep)
+    assert "'model.image_input.backbone'" in str(caught.value)
+    assert _tree(tmp_path) == before
+
+
+def test_a_nested_sweep_output_block_is_not_anchored_to_the_cwd(tmp_path):
+    """A SweepOutputBlock under ``sweep.outputs`` is an output block too: an
+    ordinary run must leave its leaves relative, not absolutize them as inputs."""
+    from honbu import DIRECTIVE, OutputLeaf
+    from honbu.flow import resolve
+    from honbu.sweeps import SweepOutputBlock
+
+    class Report(SweepOutputBlock):
+        dir_template: str | None = "sweeps/{sweep.name}"
+        metrics: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("metrics")))
+
+    class NamedSweep(SweepBlock):
+        name: str | None = None
+        outputs: Report = Field(default_factory=Report)
+
+    class WithReport(Root):
+        sweep: Annotated[NamedSweep, DIRECTIVE] = Field(default_factory=NamedSweep)
+
+    composed = base(tmp_path)
+    composed["outputs"] = {"dir_template": "single/{runtime.config_id}"}
+    res = resolve(composed, root_type=WithReport, command=TRAIN, hashes=HASHES, context=CONTEXT, cwd=tmp_path)
+    assert res.config.sweep.outputs.metrics.dir == Path("metrics")
+    assert res.portable.sweep.outputs.metrics.dir == Path("metrics")
+
+
+def test_a_parent_record_reaches_every_new_child_manifest(tmp_path):
+    parent = {
+        "run_dir": str(tmp_path / "parent"),
+        "config_hash": "sha256:abc",
+        "artifact_key": "best_checkpoint",
+        "artifact": "checkpoints/best.ckpt",
+    }
+    result = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path, parent=parent)
+    for child in result.children:
+        recorded = Manifest.load(child.run_dir).data["parent"]
+        assert recorded is not None and recorded["run_dir"] == parent["run_dir"]
+        assert recorded["artifact"] == parent["artifact"]

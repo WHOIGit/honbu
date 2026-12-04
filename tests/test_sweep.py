@@ -766,3 +766,77 @@ def test_plan_sweep_built_in_compose_spec_handles_nested_group_shadowing(tmp_pat
             compose_spec=spec,
             cwd=tmp_path,
         )
+
+
+# --- sweeping inside a disabled toggle ---------------------------------------
+
+
+def test_sweeping_inside_a_disabled_toggle_is_refused_by_the_gate(tmp_path):
+    from datetime import datetime, timezone
+
+    from honbu import FieldHash, FromHash, HashRegistry, ResolvedString, TemplatedIdentity, ToggleBlock
+    from honbu.core import TemplateContext
+    from honbu.flow import CommandSpec, TargetSpec
+    from honbu.sweeps import prepare_sweep
+
+    class EarlyStop(ToggleBlock):
+        enabled: bool = False
+        patience: int = 10
+
+    class GateRuntime(RuntimeConfig):
+        config_hash: Annotated[ResolvedString, FromHash("config_hash")] = None
+        config_id: TemplatedIdentity | None = "{runtime.config_hash:coolname}"
+
+    class GateOutputs(OutputBlock):
+        dir_template: str | None = "{runtime.sweep_id}/{runtime.config_id}"
+
+    class GateRoot(StrictModel):
+        experiment: ExperimentConfig
+        runtime: GateRuntime = Field(default_factory=GateRuntime)
+        early_stop: EarlyStop = Field(default_factory=EarlyStop)
+        output_root: PortablePath = Path("./runs")
+        outputs: GateOutputs = Field(default_factory=GateOutputs)
+        sweep: SweepDeclaration = Field(default_factory=SweepBlock)
+
+    composed = {
+        "experiment": {"name": "reef"},
+        "output_root": str(tmp_path / "runs"),
+        "sweep": {"gate": "runtime.config_id", "axes": {"early_stop.patience": [5, 20]}},
+    }
+    sweep_dir = tmp_path / "sweeps" / "es"
+    with pytest.raises(RefusalError, match="early_stop.patience"):
+        prepare_sweep(
+            composed,
+            root_type=GateRoot,
+            command=CommandSpec(
+                name=("train",),
+                target=TargetSpec(
+                    template="outputs.dir_template", resolved="outputs.dir", root="output_root"
+                ),
+                hashes=("config_hash",),
+            ),
+            hashes=HashRegistry([FieldHash(name="config_hash", include=["experiment", "early_stop"])]),
+            context=TemplateContext(
+                now_local=datetime(2026, 8, 28, 9, 0, 0),
+                now_utc=datetime(2026, 8, 28, 13, 0, 0, tzinfo=timezone.utc),
+                seed="fixedseed",
+            ),
+            cwd=tmp_path,
+            sweep_dir=sweep_dir,
+        )
+    assert not sweep_dir.exists()
+
+
+# --- declared group keys in the contested-override check ---------------------
+
+
+def test_a_declared_group_key_contests_its_axis_and_undeclared_keys_do_not():
+    axes = sweep_axes(block(axes={"model.backbone": ["a", "b"]}), root_type=Root)
+    declared = {"model.backbone": "backbone"}
+    for token in ("backbone=a", "~backbone", "+backbone=b"):
+        with pytest.raises(RefusalError, match="'model.backbone'"):
+            check_no_override_contests_an_axis(axes, [token], group_paths=declared)
+    # Without the declaration, ``backbone`` is just an unrelated top-level key.
+    check_no_override_contests_an_axis(axes, ["backbone=a"])
+    # A different mount of the same group addresses a different path.
+    check_no_override_contests_an_axis(axes, ["backbone@other.slot=a"], group_paths=declared)

@@ -36,6 +36,7 @@ CONVENTIONAL_FLAGS: Mapping[str, str] = MappingProxyType(
         "config_dir": "--config-dir",
         "clobber": "--clobber",
         "resume": "--resume",
+        "yes": "--yes",
     }
 )
 
@@ -397,3 +398,34 @@ def emit_warnings(
     target = stream if stream is not None else sys.stderr
     for warning in warnings:
         print(f"{prefix}: {warning}", file=target)
+
+
+def confirm(
+    question: str,
+    *,
+    yes: bool,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    flag: str = CONVENTIONAL_FLAGS["yes"],
+) -> bool:
+    """Ask a yes/no question, defaulting to no, without ever blocking a script.
+
+    ``yes=True`` returns true without prompting. When standard input is not a
+    terminal and ``yes`` is unset, this refuses naming ``flag`` rather than waiting
+    for input that will never come. Otherwise it prompts ``"{question} [y/N] "``;
+    only an answer starting with ``y`` confirms.
+    """
+    if yes:
+        return True
+    source = stdin if stdin is not None else sys.stdin
+    isatty = getattr(source, "isatty", None)
+    if source is None or not callable(isatty) or not isatty():
+        raise RefusalError(
+            f"{question} — standard input is not a terminal, so there is no one to "
+            f"answer; pass {flag} to proceed non-interactively"
+        )
+    target = stdout if stdout is not None else sys.stdout
+    target.write(f"{question} [y/N] ")
+    target.flush()
+    answer = source.readline()
+    return answer.strip().lower().startswith("y")
