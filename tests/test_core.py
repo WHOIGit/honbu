@@ -1548,3 +1548,24 @@ def test_the_configuration_keeps_the_path(tmp_path):
     ckpt.write_bytes(b"w")
     root = WeightsRoot.model_validate({"weights": {"uri": str(ckpt)}})
     assert root.model_dump()["weights"]["uri"] == str(ckpt)
+
+
+def test_a_rewrite_keeping_size_and_mtime_is_not_served_from_the_cache(tmp_path):
+    import os
+
+    ckpt = tmp_path / "w.ckpt"
+    ckpt.write_bytes(b"AAAA")
+    first = _weights_digest(str(ckpt))[0]
+    stat = ckpt.stat()
+    ckpt.write_bytes(b"BBBB")  # same length
+    os.utime(ckpt, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # mtime preserved
+    fresh = tmp_path / "fresh.ckpt"
+    fresh.write_bytes(b"BBBB")
+    assert _weights_digest(str(ckpt))[0] == _weights_digest(str(fresh))[0] != first
+
+
+def test_a_file_uri_hashes_like_its_local_path(tmp_path):
+    ckpt = tmp_path / "w.ckpt"
+    ckpt.write_bytes(b"w")
+    assert _weights_digest(ckpt.as_uri())[0] == _weights_digest(str(ckpt))[0]
+    assert _weights_digest(ckpt.as_uri())[1]["weights"]["uri"].startswith("sha256:")

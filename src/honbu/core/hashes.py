@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 from typing import Any
 
 from pydantic import BaseModel
@@ -277,22 +279,44 @@ def _digest_file_references(node: Any, path: Sequence[str]) -> None:
     if rest:
         _digest_file_references(node[head], rest)
         return
-    value = node[head]
-    if isinstance(value, str) and value and "://" not in value:
-        candidate = Path(value).expanduser()
-        if candidate.is_file():
-            node[head] = _cached_file_digest(candidate.resolve())
+    candidate = _local_file(node[head])
+    if candidate is not None:
+        node[head] = _cached_file_digest(candidate)
+
+
+def _local_file(value: Any) -> Path | None:
+    """The existing local file a reference names, or None.
+
+    A plain path (absolute, or relative to the working directory) and a
+    ``file://`` URI both name local files; any other scheme is remote and is never
+    read during hashing.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    if "://" in value:
+        parsed = urlparse(value)
+        if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+            return None
+        value = url2pathname(parsed.path)
+    candidate = Path(value).expanduser()
+    return candidate.resolve() if candidate.is_file() else None
 
 
 def _cached_file_digest(path: Path) -> str:
     stat = path.stat()
-    return _file_digest_for(str(path), stat.st_size, stat.st_mtime_ns)
+    # ctime moves on every content write and on any mtime reset, and the inode on
+    # a replace-by-rename, so a rewrite that keeps size and mtime still misses.
+    return _file_digest_for(
+        str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    )
 
 
 @lru_cache(maxsize=256)
-def _file_digest_for(path: str, size: int, mtime_ns: int) -> str:
+def _file_digest_for(
+    path: str, dev: int, ino: int, size: int, mtime_ns: int, ctime_ns: int
+) -> str:
     """One read per file version, however many sweep children reference it."""
-    del size, mtime_ns  # cache key only
+    del dev, ino, size, mtime_ns, ctime_ns  # cache key only
     return file_digest(path)
 
 

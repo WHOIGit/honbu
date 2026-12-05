@@ -121,8 +121,10 @@ anything:
   minted per invocation is refused;
 - that it **distinguishes** every pair of children, naming the colliding children and
   the axes whose values differ between them when it does not;
-- that the resolved child directories are themselves distinct, since a lossy template
-  function can collapse two sound gate values into one directory.
+- that child run directories, enabled output leaves, and declared step scopes are
+  disjoint across children. A shared directory, nested directories, and symlinks
+  into another child’s outputs are refused. Disjoint external child outputs are
+  supported. The check includes saved outputs of existing and retired children.
 
 `runtime.config_id` is the usual answer: a name for the configuration digest, so it
 differs exactly when the children differ.
@@ -246,6 +248,21 @@ axis and prepare again: only the child you gained is written, everything existin
 stays where it is, and the sweep keeps its identity. Remove a value and nothing is
 deleted — the child is retained, marked outside the current definition (`retired` /
 `retired_missing` in `SweepStatus`), so results that exist stay reachable.
+
+Each child resolves under its own template context (the invocation's seed
+extended by its index), so per-invocation identities such as
+`runtime.run_id = "{:coolname}"` differ between children; an existing child keeps
+the identities its manifest records. A child's target that already holds a run
+which is not this sweep's child — a hand run, another sweep's child — is refused
+at preview rather than adopted. Reuse also requires the same behavioral
+configuration. For example, with an epoch-count gate, changing the learning
+rate can leave the gate and directory unchanged. Preview and preparation
+both refuse that collision. They use the project's configured configuration
+hash, or Honbu's behavioral projection when the command supplies no such hash.
+Older children without either digest can be checked against their saved
+configuration. If a file reference could have pointed to local weights, its
+original bytes cannot be verified from the saved name alone. Use a new sweep
+directory in that case.
 
 ## Aggregating results
 

@@ -24,26 +24,29 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from honbu.core.hashes import HashRegistry
+from honbu.core.blocks import CONFIG_HASH_NAME
+from honbu.core.canonical import hash_source
+from honbu.core.hashes import HashRegistry, project_model
 from honbu.core.identifiers import deterministic_id
-from honbu.core.io import atomic_write_json, atomic_write_text
-from honbu.core.markers import parse_dotted
+from honbu.core.io import atomic_write_json, atomic_write_text, read_json
+from honbu.core.markers import ContentDigestMarker, marked_field_paths, parse_dotted
 from honbu.core.targets import MANIFEST_NAME
 from honbu.core.templates import TemplateContext, TemplateRegistry, template_value_paths
 from honbu.errors import DeclarationError, RefusalError
 from honbu.flow.commands import CommandSpec, TargetSpec, field_default
 from honbu.flow.compose import ComposeSpec
+from honbu.flow.manifest import Manifest
 from honbu.flow.project import ProjectSpec
-from honbu.flow.resolve import Resolution, resolve
+from honbu.flow.resolve import Resolution, field_values_at, resolve
 from honbu.flow.run import (
     COMPOSED_NAME,
     CONFIG_DIRNAME,
@@ -58,6 +61,7 @@ from honbu.sweeps.definitions import (
     without_sweep_block,
 )
 from honbu.sweeps.gate import check_gate, require_gate
+from honbu.sweeps.outputs import validate_child_outputs, writable_dirs
 from honbu.sweeps.plan import SweepPlan, plan_sweep, sweep_composers
 
 #: The child's own record of what produced it, beside its configuration bundle.
@@ -241,8 +245,15 @@ def _resolve_child(
     context: TemplateContext,
     templates: TemplateRegistry | None,
     cwd: Path | None,
+    index: int,
 ) -> Resolution:
     """Resolve one child with its sweep membership supplied explicitly.
+
+    Each child resolves under its own template context (the invocation's seed
+    extended by the child's index), so per-invocation identities such as
+    ``runtime.run_id = "{:coolname}"`` differ between children instead of every
+    child of one preparation sharing a run identity. The derivation is
+    deterministic, so preview and preparation with one context agree.
 
     ``sweep_id`` is passed via ``resolve(..., sweep_id=...)`` rather than
     authored into ``config`` so ``runtime.sweep_id`` stays strictly resolved-only
@@ -256,11 +267,93 @@ def _resolve_child(
         root_type=root_type,
         command=command,
         hashes=hashes,
-        context=context,
+        context=child_context(context, index),
         templates=templates,
         cwd=cwd,
         sweep_id=sweep_id,
     )
+
+
+def child_context(context: TemplateContext, index: int) -> TemplateContext:
+    """The template context one sweep child resolves under: same clock, own seed."""
+    return replace(context, seed=f"{context.seed}:child:{index}")
+
+
+def _check_existing_child(
+    resolution: Resolution,
+    *,
+    sweep_id: str,
+    gate_value: Any,
+    coordinate: Coordinate,
+    config_hash_name: str,
+    behavioral_digest: str,
+) -> Manifest:
+    """Refuse to adopt a run directory that is not this sweep's child.
+
+    An existing manifest at a child's target is left untouched as an existing
+    child, so it must be one: a hand run, another sweep's child, or a stale
+    directory at the same path would otherwise be shared — and later resumed and
+    written — by this sweep.
+    """
+    target = resolution.target
+    assert target is not None
+    record_path = target / CONFIG_DIRNAME / CHILD_COORDINATE_NAME
+    record = read_json(record_path) if record_path.is_file() else None
+    if not isinstance(record, dict) or (
+        record.get("sweep_id") != sweep_id
+        or repr(record.get("gate_value")) != repr(gate_value)
+    ):
+        owner = (
+            f"a child of sweep {record.get('sweep_id')!r}"
+            if isinstance(record, dict)
+            else "not a sweep child"
+        )
+        raise RefusalError(
+            f"child #{coordinate.index} {dict(coordinate.values)} targets {target}, which "
+            f"already holds a run that is {owner}. A sweep only adopts its own children; "
+            f"move that directory or choose another sweep.name"
+        )
+
+    manifest = Manifest.load(target)
+    if config_hash_name in resolution.hashes:
+        entry = (manifest.data.get("hashes") or {}).get(config_hash_name)
+        stored = entry.get("value") if isinstance(entry, Mapping) else None
+    else:
+        # Configuration hashes are optional. Use the full marker-aware
+        # behavioral projection when the command supplies no config digest.
+        stored = record.get("behavioral_digest")
+        if stored is None:
+            # Children prepared before the projection was persisted.
+            snapshot = target / CONFIG_DIRNAME / RESOLVED_NAME
+            try:
+                previous = type(resolution.portable).model_validate(
+                    yaml.safe_load(snapshot.read_text(encoding="utf-8"))
+                )
+            except (OSError, ValidationError, yaml.YAMLError) as exc:
+                raise RefusalError(
+                    f"cannot verify existing sweep child at {snapshot}: {exc}"
+                ) from None
+            source = project_model(previous)
+            # A legacy snapshot contains names, not the historical bytes of
+            # local files. Hashing today's file twice would always agree.
+            for path in marked_field_paths(type(previous), ContentDigestMarker):
+                for name, value in field_values_at(source, path):
+                    if isinstance(value, str) and value and (
+                        "://" not in value or value.lower().startswith("file://")
+                    ):
+                        raise RefusalError(
+                            f"cannot reuse {target}: no historical digest for file reference "
+                            f"{name}. Choose a new sweep directory."
+                        )
+            stored = hash_source(source)
+    if stored != behavioral_digest:
+        raise RefusalError(
+            f"cannot reuse child #{coordinate.index} at {target}: gate value {gate_value!r} "
+            f"matches but the behavioral configuration differs (stored {stored}, planned "
+            f"{behavioral_digest}). Choose another sweep directory or a gate that distinguishes "
+            "these configurations."
+        )
+    return manifest
 
 
 @dataclass(frozen=True)
@@ -280,6 +373,8 @@ class _Planned:
     warnings: tuple[str, ...]
     sweep_resolution: Resolution | None
     hashes: HashRegistry
+    config_hash_name: str
+    behavioral_digests: tuple[str, ...]
 
 
 def _plan_preparation(
@@ -288,6 +383,7 @@ def _plan_preparation(
     command: CommandSpec,
     sweep_dir: Path | None,
     sweep_target: TargetSpec | None,
+    reserved_outputs: Callable[[Path], Iterable[Path]] | None,
     root_type: type[BaseModel] | None,
     hashes: HashRegistry | None,
     context: TemplateContext | None,
@@ -301,6 +397,7 @@ def _plan_preparation(
     cwd: Path | None,
     block: SweepBlock | None,
     project: ProjectSpec | None,
+    config_hash_name: str | None,
 ) -> _Planned:
     """Expand, validate, resolve, and check the gate — the whole of preparation
     except writing. Refuses exactly as preparation does, and touches no file."""
@@ -332,6 +429,8 @@ def _plan_preparation(
         else (project.compose_spec if project is not None else None)
     )
     ctx = context if context is not None else TemplateContext.now()
+    if config_hash_name is None:
+        config_hash_name = project.config_hash_name if project else CONFIG_HASH_NAME
 
     child_cb = compose_child
     without_cb = compose_without
@@ -442,6 +541,7 @@ def _plan_preparation(
                 context=ctx,
                 templates=resolved_templates,
                 cwd=cwd,
+                index=coordinate.index,
             )
         except ValidationError as exc:
             if _is_cross_field_validator_rejection(exc):
@@ -483,10 +583,44 @@ def _plan_preparation(
             context=divergent_ctx,
             templates=resolved_templates,
             cwd=cwd,
+            index=valid_coordinates[0].index,
         )
 
     _check_gate_over(
         gate, valid_coordinates, valid_resolutions, command, resolve_first
+    )
+
+    from honbu.sweeps.gate import read_path
+
+    behavioral_digests = tuple(
+        res.hashes[config_hash_name].value if config_hash_name in res.hashes
+        else hash_source(project_model(res.portable))
+        for res in valid_resolutions
+    )
+    for coordinate, resolution, digest in zip(
+        valid_coordinates, valid_resolutions, behavioral_digests
+    ):
+        assert resolution.target is not None
+        if (resolution.target / MANIFEST_NAME).is_file():
+            _check_existing_child(
+                resolution,
+                sweep_id=sweep_id,
+                gate_value=read_path(resolution.portable, gate),
+                coordinate=coordinate,
+                config_hash_name=config_hash_name,
+                behavioral_digest=digest,
+            )
+
+    reserved = list(_sweep_metadata(target_sweep_dir))
+    if sweep_resolution is not None:
+        reserved.extend(writable_dirs(sweep_resolution.config, sweep_resolution.command))
+    validate_child_outputs(
+        root_type=resolved_root,
+        command=command,
+        previous=(Path(entry["run_dir"]) for entry in (existing or {}).get("children", ())),
+        planned=valid_resolutions,
+        reserved=reserved,
+        reserved_outputs=reserved_outputs,
     )
 
     return _Planned(
@@ -503,6 +637,8 @@ def _plan_preparation(
         warnings=tuple(dict.fromkeys(warnings)),
         sweep_resolution=sweep_resolution,
         hashes=resolved_hashes,
+        config_hash_name=config_hash_name,
+        behavioral_digests=behavioral_digests,
     )
 
 
@@ -537,6 +673,8 @@ class SweepPreview:
     axes: tuple[Axis, ...]
     children: tuple[PreviewChild, ...]
     warnings: tuple[str, ...]
+    #: The resolved sweep-level config when the caller supplied a sweep_target.
+    sweep_resolution: Resolution | None = None
 
     def __len__(self) -> int:
         return len(self.children)
@@ -552,8 +690,6 @@ class SweepPreview:
 
 
 def _manifest_state(run_dir: Path) -> str:
-    from honbu.core.io import read_json
-
     path = run_dir / MANIFEST_NAME
     if not path.is_file():
         return "missing"
@@ -616,6 +752,7 @@ def _preview_of(planned: _Planned) -> SweepPreview:
         axes=planned.plan.axes,
         children=tuple(rows),
         warnings=planned.warnings,
+        sweep_resolution=planned.sweep_resolution,
     )
 
 
@@ -625,6 +762,7 @@ def preview_sweep(
     command: CommandSpec,
     sweep_dir: Path | None = None,
     sweep_target: TargetSpec | None = None,
+    reserved_outputs: Callable[[Path], Iterable[Path]] | None = None,
     root_type: type[BaseModel] | None = None,
     hashes: HashRegistry | None = None,
     context: TemplateContext | None = None,
@@ -648,18 +786,19 @@ def preview_sweep(
     """Every check :func:`prepare_sweep` runs, raising the same refusals, writing nothing.
 
     Accepts exactly :func:`prepare_sweep`'s inputs (the write-only ones —
-    ``argv_text``, ``config_hash_name``, ``argv_prefix``, the flag spellings, and
+    ``argv_text``, ``argv_prefix``, the flag spellings, and
     ``parent`` —
     are accepted and ignored), so a caller can preview and then prepare with one
     argument set. Both share one planning core, so preparation then writes exactly
     the children this reports as ``new`` and leaves the rest as reported.
     """
-    del argv_text, config_hash_name, argv_prefix, resolved_flag, resume_flag, parent
+    del argv_text, argv_prefix, resolved_flag, resume_flag, parent
     planned = _plan_preparation(
         composed,
         command=command,
         sweep_dir=sweep_dir,
         sweep_target=sweep_target,
+        reserved_outputs=reserved_outputs,
         root_type=root_type,
         hashes=hashes,
         context=context,
@@ -673,6 +812,7 @@ def preview_sweep(
         cwd=cwd,
         block=block,
         project=project,
+        config_hash_name=config_hash_name,
     )
     return _preview_of(planned)
 
@@ -757,6 +897,7 @@ def prepare_sweep(
     command: CommandSpec,
     sweep_dir: Path | None = None,
     sweep_target: TargetSpec | None = None,
+    reserved_outputs: Callable[[Path], Iterable[Path]] | None = None,
     root_type: type[BaseModel] | None = None,
     hashes: HashRegistry | None = None,
     context: TemplateContext | None = None,
@@ -785,6 +926,9 @@ def prepare_sweep(
     its reporting leaves, and persisting ``config/composed.yaml``,
     ``config/resolved.yaml``, and ``config/index.json``).
 
+    The optional reserved_outputs(child_dir) callback reserves project-owned paths
+    that must remain disjoint from child writes, such as lock directories.
+
     When ``compose_spec`` (or ``project``) is given, group-axis child composition
     and group-shadow validation are wired automatically via
     :func:`~honbu.sweeps.sweep_composers`; explicit ``compose_child`` /
@@ -804,6 +948,7 @@ def prepare_sweep(
         command=command,
         sweep_dir=sweep_dir,
         sweep_target=sweep_target,
+        reserved_outputs=reserved_outputs,
         root_type=root_type,
         hashes=hashes,
         context=context,
@@ -817,6 +962,7 @@ def prepare_sweep(
         cwd=cwd,
         block=block,
         project=project,
+        config_hash_name=config_hash_name,
     )
     target_sweep_dir = planned.sweep_dir
 
@@ -831,12 +977,13 @@ def prepare_sweep(
             sweep_hash=planned.plan.digest,
             hashes=planned.hashes,
             argv_text=argv_text,
-            config_hash_name=config_hash_name,
+            config_hash_name=planned.config_hash_name,
+            behavioral_digest=digest,
             project=project,
             parent=parent,
         )
-        for coordinate, config, resolution in zip(
-            planned.coordinates, planned.configs, planned.resolutions
+        for coordinate, config, resolution, digest in zip(
+            planned.coordinates, planned.configs, planned.resolutions, planned.behavioral_digests
         )
     )
 
@@ -918,7 +1065,8 @@ def _write_child(
     sweep_hash: str,
     hashes: HashRegistry,
     argv_text: str,
-    config_hash_name: str | None = None,
+    config_hash_name: str,
+    behavioral_digest: str,
     project: ProjectSpec | None = None,
     parent: Mapping[str, Any] | None = None,
 ) -> PreparedChild:
@@ -930,12 +1078,22 @@ def _write_child(
     gate_value = read_path(resolution.portable, gate)
 
     if (target / MANIFEST_NAME).is_file():
+        # The child's own identities, not this invocation's fresh resolution of
+        # it: an existing child keeps the run_id it was prepared (and ran) with.
+        manifest = _check_existing_child(
+            resolution,
+            sweep_id=sweep_id,
+            gate_value=gate_value,
+            coordinate=coordinate,
+            config_hash_name=config_hash_name,
+            behavioral_digest=behavioral_digest,
+        )
         return PreparedChild(
             index=coordinate.index,
             coordinate=coordinate,
             gate_value=gate_value,
             run_dir=target,
-            identities=dict(resolution.identities),
+            identities=dict(manifest.data.get("identities") or {}),
             created=False,
         )
 
@@ -955,17 +1113,17 @@ def _write_child(
         index=coordinate.index,
         values=dict(coordinate.values),
     )
-    atomic_write_json(
-        target / CONFIG_DIRNAME / CHILD_COORDINATE_NAME,
-        {
-            "sweep_id": sweep_id,
-            "sweep_hash": sweep_hash,
-            "index": coordinate.index,
-            "gate": gate,
-            "gate_value": gate_value,
-            "values": dict(coordinate.values),
-        },
-    )
+    record = {
+        "sweep_id": sweep_id,
+        "sweep_hash": sweep_hash,
+        "index": coordinate.index,
+        "gate": gate,
+        "gate_value": gate_value,
+        "values": dict(coordinate.values),
+    }
+    if config_hash_name not in resolution.hashes:
+        record["behavioral_digest"] = behavioral_digest
+    atomic_write_json(target / CONFIG_DIRNAME / CHILD_COORDINATE_NAME, record)
     return PreparedChild(
         index=coordinate.index,
         coordinate=coordinate,
@@ -1022,8 +1180,6 @@ def write_sweep_index(
 
 def read_sweep_index(sweep_dir: Path) -> dict[str, Any]:
     """The index, or a refusal naming what is missing."""
-    from honbu.core.io import read_json
-
     path = sweep_dir / CONFIG_DIRNAME / SWEEP_INDEX_NAME
     if not path.is_file():
         raise RefusalError(f"no sweep index at {path}")
@@ -1046,3 +1202,26 @@ def load_sweep_index(sweep_dir: Path) -> dict[str, Any] | None:
     """The index if the directory holds one, else None. Never refuses."""
     path = sweep_dir / CONFIG_DIRNAME / SWEEP_INDEX_NAME
     return read_sweep_index(sweep_dir) if path.is_file() else None
+
+
+def _sweep_metadata(sweep_dir: Path) -> tuple[Path, ...]:
+    return tuple(sweep_dir / name for name in (CONFIG_DIRNAME, MANIFEST_NAME, COMMANDS_NAME))
+
+
+def check_prepared_sweep_outputs(
+    sweep_dir: Path,
+    *,
+    root_type: type[BaseModel],
+    command: CommandSpec,
+    reserved: Iterable[Path] = (),
+    replay: Resolution | None = None,
+) -> frozenset[Path]:
+    """Return child-owned paths, refusing overlaps before resuming a prepared sweep."""
+    index = read_sweep_index(sweep_dir)
+    return validate_child_outputs(
+        root_type=root_type,
+        command=command,
+        previous=(Path(entry["run_dir"]) for entry in index["children"]),
+        reserved=(*_sweep_metadata(sweep_dir), *reserved),
+        replay=replay,
+    )

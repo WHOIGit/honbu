@@ -10,11 +10,13 @@ import pytest
 from pydantic import Field
 
 from honbu import (
+    CONTENT_DIGEST,
     ExperimentConfig,
     FieldHash,
     FromHash,
     HashRegistry,
     OutputBlock,
+    OutputLeaf,
     PortablePath,
     RefusalError,
     ResolvedString,
@@ -146,6 +148,88 @@ def test_children_land_in_distinct_directories(tmp_path):
     assert len({child.run_dir for child in result.children}) == 4
 
 
+class LeafOutputs(Outputs):
+    scores: OutputLeaf = Field(default_factory=lambda: OutputLeaf(dir=Path("scores")))
+
+
+class LeafRoot(Root):
+    outputs: LeafOutputs = Field(default_factory=LeafOutputs)
+
+
+def leaf_sweep(composed, tmp_path, fn=prepare_sweep, command=TRAIN):
+    return fn(
+        composed, root_type=LeafRoot, command=command, hashes=HASHES,
+        context=CONTEXT, cwd=tmp_path, sweep_dir=tmp_path / "sweep",
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["preview", "prepare"])
+def test_children_with_shared_enabled_leaves_are_refused_before_writing(tmp_path, entry_point):
+    from honbu.sweeps import preview_sweep
+
+    composed = swept(tmp_path, {"epochs": [10, 20]})
+    composed["outputs"] = {"scores": {"dir": str(tmp_path / "shared")}}
+    with pytest.raises(RefusalError, match="output directories overlap"):
+        leaf_sweep(composed, tmp_path, preview_sweep if entry_point == "preview" else prepare_sweep)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_disabled_shared_leaf_and_distinct_external_paths_are_allowed(tmp_path):
+    first = swept(tmp_path, {"epochs": [10, 20]})
+    first["outputs"] = {"scores": {"enabled": False, "dir": str(tmp_path / "ignored")}}
+    from dataclasses import replace
+    from honbu.flow import StepSpec
+
+    command = replace(TRAIN, steps=(StepSpec("score", scope=("outputs.scores.dir",), on_resume="restart"),))
+    leaf_sweep(first, tmp_path, command=command)
+    second = swept(tmp_path, {"epochs": [30, 40]})
+    second["outputs"] = {"scores": {"dir_template": str(tmp_path / "external" / "{epochs}")}}
+    assert len(leaf_sweep(second, tmp_path).created) == 2
+
+
+@pytest.mark.parametrize("epochs", [[20], [10, 20]])
+def test_saved_child_keeps_ownership_of_external_outputs_on_reprepare(tmp_path, epochs):
+    first = swept(tmp_path, {"epochs": [10]})
+    first["outputs"] = {"scores": {"dir": str(tmp_path / "shared")}}
+    existing = leaf_sweep(first, tmp_path)
+    index = existing.sweep_dir / CONFIG_DIRNAME / SWEEP_INDEX_NAME
+    before = index.read_bytes()
+
+    # The existing child keeps 'shared' in its saved snapshot even if its new
+    # definition drops that path or removes the child from the current expansion.
+    changed = swept(tmp_path, {"epochs": epochs})
+    changed["outputs"] = {"scores": {"dir_template": str(tmp_path / "shared" / "{epochs}")}}
+    with pytest.raises(RefusalError, match="output directories overlap"):
+        leaf_sweep(changed, tmp_path)
+    assert index.read_bytes() == before
+
+
+def test_symlink_inside_a_retired_child_cannot_become_another_childs_output(tmp_path):
+    old = leaf_sweep(swept(tmp_path, {"epochs": [10]}), tmp_path).children[0]
+    link = old.run_dir / "alias"
+    link.symlink_to(tmp_path / "external", target_is_directory=True)
+    new = swept(tmp_path, {"epochs": [20]})
+    new["outputs"] = {"scores": {"dir": str(link / "scores")}}
+    with pytest.raises(RefusalError, match="contains output symlink"):
+        leaf_sweep(new, tmp_path)
+
+
+def test_step_scope_outside_the_target_block_participates_in_child_isolation(tmp_path):
+    from dataclasses import replace
+    from honbu.flow import StepSpec
+    from honbu.sweeps import preview_sweep
+
+    class WithExport(LeafRoot):
+        export_dir: PortablePath
+
+    command = replace(TRAIN, steps=(StepSpec("export", scope=("export_dir",)),))
+    composed = swept(tmp_path, {"epochs": [10, 20]})
+    composed["export_dir"] = str(tmp_path / "external")
+    with pytest.raises(RefusalError, match="output directories overlap"):
+        preview_sweep(composed, root_type=WithExport, command=command, hashes=HASHES,
+                      context=CONTEXT, cwd=tmp_path, sweep_dir=tmp_path / "sweep")
+
+
 def test_the_child_records_the_axis_values_that_produced_it(tmp_path):
     """In the configuration directory: it is the desugared form of the axes,
     legible without re-deriving the matrix."""
@@ -209,6 +293,100 @@ def test_re_preparing_leaves_existing_children_untouched(tmp_path):
     assert [c.created for c in second.children] == [False, False]
     for child in second.children:
         assert (child.run_dir / "manifest.json").stat().st_mtime_ns == stamps[child.run_dir]
+
+
+def test_non_hash_gate_refuses_behavioral_drift_before_writing(tmp_path):
+    composed = swept(tmp_path, {"epochs": [10, 20]}, gate="epochs")
+    composed["outputs"] = {"dir_template": "{runtime.sweep_id}/{epochs}"}
+    prepare(composed, tmp_path)
+    before = _tree(tmp_path)
+    composed["lr"] = 0.7
+    # A new first coordinate must not be created before the existing one is checked.
+    composed["sweep"]["axes"]["epochs"] = [30, 10]
+    for action in (preview, prepare):
+        with pytest.raises(RefusalError, match="gate value 10.*behavioral configuration differs"):
+            action(composed, tmp_path)
+        assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reuse_without_a_declared_config_hash(tmp_path, legacy):
+    from honbu.sweeps import preview_sweep
+
+    class UnhashedRoot(Root):
+        runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+
+    composed = swept(tmp_path, {"epochs": [10, 20]}, gate="epochs")
+    composed["outputs"] = {"dir_template": "{runtime.sweep_id}/{epochs}"}
+    options = dict(
+        root_type=UnhashedRoot,
+        command=CommandSpec(name=("train",), target=TARGET),
+        sweep_dir=tmp_path / "sweep",
+    )
+    first = prepare_sweep(composed, **options)
+    if legacy:
+        for child in first.children:
+            path = child.run_dir / CONFIG_DIRNAME / CHILD_COORDINATE_NAME
+            record = json.loads(path.read_text())
+            del record["behavioral_digest"]
+            path.write_text(json.dumps(record))
+    assert all(not c.created for c in prepare_sweep(composed, **options).children)
+    composed["lr"] = 0.7
+    with pytest.raises(RefusalError, match="behavioral configuration differs"):
+        preview_sweep(composed, **options)
+
+
+def test_reuse_honors_the_projects_config_hash_and_the_callers_override(tmp_path):
+    from honbu.flow import ProjectSpec
+    from honbu.sweeps import preview_sweep
+
+    hashes = HashRegistry([
+        FieldHash("config_hash", include=["epochs"]),
+        FieldHash("fit_hash", include=["epochs", "lr"]),
+    ])
+    project = ProjectSpec(
+        root_type=Root, compose_spec=ComposeSpec(), hashes=hashes, config_hash_name="fit_hash"
+    )
+    options = dict(
+        project=project,
+        sweep_dir=tmp_path / "sweep",
+        command=CommandSpec(name=("train",), target=TARGET, hashes=hashes.names),
+    )
+    composed = swept(tmp_path, {"epochs": [10, 20]})
+    prepare_sweep(composed, **options)
+    composed["lr"] = 0.7
+    with pytest.raises(RefusalError, match="behavioral configuration differs"):
+        preview_sweep(composed, **options)
+    override = preview_sweep(composed, **options, config_hash_name="config_hash")
+    assert len(override.of("existing")) == 2
+
+
+def test_hashless_reuse_needs_evidence_of_the_original_file_bytes(tmp_path):
+    from honbu.sweeps import preview_sweep
+
+    class FileRoot(Root):
+        runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+        weights: Annotated[str, CONTENT_DIGEST]
+
+    weights = tmp_path / "weights"
+    weights.write_bytes(b"original")
+    composed = swept(tmp_path, {"epochs": [10]}, gate="epochs")
+    composed.update(weights=str(weights), outputs={"dir_template": "{runtime.sweep_id}/{epochs}"})
+    options = dict(
+        root_type=FileRoot,
+        command=CommandSpec(name=("train",), target=TARGET),
+        sweep_dir=tmp_path / "sweep",
+    )
+    child = prepare_sweep(composed, **options).children[0]
+    weights.write_bytes(b"replacement")
+    with pytest.raises(RefusalError, match="behavioral configuration differs"):
+        preview_sweep(composed, **options)
+    path = child.run_dir / CONFIG_DIRNAME / CHILD_COORDINATE_NAME
+    legacy = json.loads(path.read_text())
+    del legacy["behavioral_digest"]
+    path.write_text(json.dumps(legacy))
+    with pytest.raises(RefusalError, match="no historical digest for file reference weights"):
+        preview_sweep(composed, **options)
 
 
 def test_growing_a_sweep_prepares_only_the_child_it_gained(tmp_path):
@@ -1231,3 +1409,43 @@ def test_a_parent_record_reaches_every_new_child_manifest(tmp_path):
         recorded = Manifest.load(child.run_dir).data["parent"]
         assert recorded is not None and recorded["run_dir"] == parent["run_dir"]
         assert recorded["artifact"] == parent["artifact"]
+
+
+# --- child identity ----------------------------------------------------------
+
+
+def test_children_of_one_preparation_have_distinct_run_ids(tmp_path):
+    result = prepare(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path)
+    run_ids = [Manifest.load(c.run_dir).data["identities"].get("run_id") for c in result.children]
+    assert all(run_ids) and len(set(run_ids)) == 3
+    assert [c.identities.get("run_id") for c in result.children] == run_ids
+
+
+def test_re_preparing_records_an_existing_childs_own_identity(tmp_path):
+    first = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    recorded = {c.gate_value: Manifest.load(c.run_dir).data["identities"] for c in first.children}
+    again = prepare(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path)
+    index = {e["gate"]: e["identities"] for e in read_sweep_index(again.sweep_dir)["children"]}
+    for gate, identities in recorded.items():
+        assert index[gate] == identities
+    assert len({ids.get("run_id") for ids in index.values()}) == 3
+
+
+def test_a_directory_that_is_not_this_sweeps_child_is_not_adopted(tmp_path):
+    first = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    foreign = first.children[0].run_dir
+    (foreign / CONFIG_DIRNAME / CHILD_COORDINATE_NAME).unlink()  # now a plain run
+    before = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    with pytest.raises(RefusalError, match="not a sweep child"):
+        prepare(swept(tmp_path, {"epochs": [10, 20, 30]}), tmp_path)
+    assert sorted(p for p in tmp_path.rglob("*") if p.is_file()) == before
+
+
+def test_another_sweeps_child_is_not_adopted(tmp_path):
+    first = prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)
+    record = first.children[0].run_dir / CONFIG_DIRNAME / CHILD_COORDINATE_NAME
+    data = json.loads(record.read_text())
+    data["sweep_id"] = "someone-else"
+    record.write_text(json.dumps(data))
+    with pytest.raises(RefusalError, match="a child of sweep 'someone-else'"):
+        prepare(swept(tmp_path, {"epochs": [10, 20]}), tmp_path)

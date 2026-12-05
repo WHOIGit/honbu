@@ -211,10 +211,10 @@ def _set_path(model: BaseModel, path: Sequence[str], value: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _authored_values_at(
+def field_values_at(
     node: Any, path: Sequence[str], prefix: tuple[str, ...] = ()
 ) -> list[tuple[str, Any]]:
-    """Return non-null authored (dotted_path, value) entries matching ``path``."""
+    """Return non-null (dotted_path, value) entries matching ``path``."""
     if not path:
         return []
     head, *rest = path
@@ -222,10 +222,10 @@ def _authored_values_at(
     if head == WILDCARD:
         if isinstance(node, Mapping):
             for key, child in node.items():
-                found.extend(_authored_values_at(child, rest, (*prefix, str(key))))
+                found.extend(field_values_at(child, rest, (*prefix, str(key))))
         elif isinstance(node, (list, tuple)):
             for index, child in enumerate(node):
-                found.extend(_authored_values_at(child, rest, (*prefix, str(index))))
+                found.extend(field_values_at(child, rest, (*prefix, str(index))))
         return found
     if not isinstance(node, Mapping) or head not in node:
         return []
@@ -235,7 +235,7 @@ def _authored_values_at(
         if value is not None:
             found.append((".".join(here), value))
         return found
-    return _authored_values_at(value, rest, here)
+    return field_values_at(value, rest, here)
 
 
 def _check_no_authored_resolved_only(
@@ -243,7 +243,7 @@ def _check_no_authored_resolved_only(
 ) -> None:
     offenders: list[str] = []
     for path in marked_field_paths(root_type, ResolvedOnlyMarker):
-        for dotted_path, _ in _authored_values_at(composed, path):
+        for dotted_path, _ in field_values_at(composed, path):
             offenders.append(dotted_path)
     if offenders:
         listed = ", ".join(sorted(offenders))
@@ -685,7 +685,9 @@ def _phase7_leaves(
     return tuple(warnings)
 
 
-def _absolute_view(portable: BaseModel, command: CommandSpec, *, root: Path) -> BaseModel:
+def absolute_output_view(
+    portable: BaseModel, command: CommandSpec, *, target: Path | None
+) -> BaseModel:
     """The same configuration with output paths joined.
 
     A deep copy plus a rewrite of the paths the walkers already know about — fifteen
@@ -695,14 +697,10 @@ def _absolute_view(portable: BaseModel, command: CommandSpec, *, root: Path) -> 
     silently.
     """
     absolute = portable.model_copy(deep=True)
-    if command.target is None:
+    if command.target is None or target is None:
         return absolute
 
     spec = command.target
-    stored = _get(absolute, spec.resolved)
-    if stored is None:
-        return absolute
-    target = anchor(Path(stored), base=root)
     _set(absolute, spec.resolved, target)
 
     target_block_path = spec.resolved.rsplit(".", 1)[0]
@@ -926,7 +924,10 @@ def resolve(
         if command.target is not None
         else base
     )
-    absolute = _absolute_view(portable, command, root=root_dir)
+    stored = _get(portable, command.target.resolved) if command.target else None
+    absolute = absolute_output_view(
+        portable, command, target=anchor(Path(stored), base=root_dir) if stored is not None else None
+    )
 
     return Resolution(
         config=absolute,

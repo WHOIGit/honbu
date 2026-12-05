@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import BaseModel
 
 from honbu.errors import RefusalError
 from honbu.flow.commands import CommandSpec
@@ -246,7 +247,7 @@ class Run:
             self._active_step = None
 
     def _scope_paths(self, scope: Sequence[str]) -> tuple[Path, ...]:
-        return tuple(_scope_dirs(self.resolution, scope))
+        return tuple(scope_dirs(self.resolution.config, scope, enabled_only=True))
 
     # ---- writing ----------------------------------------------------------
 
@@ -377,16 +378,24 @@ class Run:
 # --------------------------------------------------------------------------- #
 
 
-def _scope_dirs(resolution: Resolution, scope: Sequence[str]) -> Iterator[Path]:
+def scope_dirs(
+    config: BaseModel, scope: Sequence[str], *, enabled_only: bool = False
+) -> Iterator[Path]:
     """Absolute directories for declared scope paths.
 
     Reads the absolute view, so a leaf already joined to its block's directory
     comes back usable rather than as a bare relative name. Disabled leaves
-    (``enabled=False``) are skipped so they are neither created nor cleared.
+    (``enabled=False``) are skipped. Steps also skip paths inside disabled
+    leaves, while an explicit augment scope may target a disabled leaf’s directory.
     """
     for dotted in scope:
-        current: Any = resolution.config
+        current: Any = config
         for segment in dotted.split("."):
+            if current is None or (
+                enabled_only and isinstance(current, OutputLeaf) and not current.enabled
+            ):
+                current = None
+                break
             current = getattr(current, segment)
         if isinstance(current, OutputLeaf):
             if current.enabled and current.dir is not None:
@@ -769,7 +778,7 @@ def _scope_paths_for(resolution: Resolution, scope: Sequence[str]) -> tuple[Path
         if resolution.command.mode == "augment" and resolution.target is not None
         else _containment_root(resolution)
     )
-    return tuple(anchor(path, base=base) for path in _scope_dirs(resolution, scope))
+    return tuple(anchor(path, base=base) for path in scope_dirs(resolution.config, scope))
 
 
 def bundle_bytes(resolution: Resolution) -> bytes:
